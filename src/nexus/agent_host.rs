@@ -77,6 +77,18 @@ pub(super) fn cancel_active_agent(execution_id: &str) -> bool {
     })
 }
 
+/// A broken machine Socket must not leave its one execution-scoped tunnel
+/// running without a cancellation path. Remote Desktop ownership is separate.
+pub(super) fn cancel_all_active_agents() {
+    let cancellations = active_agent_cancellations()
+        .lock()
+        .map(|active| active.values().cloned().collect::<Vec<_>>())
+        .unwrap_or_default();
+    for cancellation in cancellations {
+        cancellation.cancel();
+    }
+}
+
 pub(super) struct ActiveAgentCancellationGuard(pub(super) String);
 
 impl Drop for ActiveAgentCancellationGuard {

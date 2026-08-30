@@ -2,10 +2,10 @@
 
 #[cfg(feature = "nexus-agent")]
 use super::agent_host::{
-    cancel_active_agent, enqueue_agent_dispatch, is_agent_execution_active,
-    next_agent_socket_frame, register_agent_cancellation,
-    remove_queued_agent, retain_queued_agent, send_agent_socket_event,
-    send_agent_socket_ack, ActiveAgentCancellationGuard, AGENT_QUEUE_CAPACITY,
+    cancel_active_agent, cancel_all_active_agents, enqueue_agent_dispatch,
+    is_agent_execution_active, next_agent_socket_frame, register_agent_cancellation,
+    remove_queued_agent, retain_queued_agent, send_agent_socket_ack, send_agent_socket_event,
+    ActiveAgentCancellationGuard, AGENT_QUEUE_CAPACITY,
 };
 #[cfg(test)]
 use super::lifecycle::LoopbackTunnelApplicationReporter;
@@ -27,8 +27,15 @@ use std::{
 };
 
 #[cfg(feature = "nexus-agent")]
+use hbb_common::futures::FutureExt;
+#[cfg(feature = "nexus-agent")]
 use hbb_common::websocket::WsFramedStream;
 use hbb_common::{config::Config, sodiumoxide::crypto::sign};
+#[cfg(feature = "nexus-agent")]
+use nexus_client::{
+    agent_socket_endpoint, parse_socket_io_event, AgentCancellation, AgentDispatch,
+    AgentExecutionFinish, AgentExecutionStart, AgentRpcRequest, AgentRuntimeMetrics,
+};
 pub use nexus_client::{
     control::{PresenceSessionKeyLease, SignedControlPlaneRequest},
     desired_state::VerifiedDesiredState,
@@ -42,12 +49,11 @@ pub use nexus_client::{
     NexusRuntime, RuntimeConfig,
 };
 #[cfg(feature = "nexus-agent")]
-use nexus_client::{
-    agent_socket_endpoint, parse_socket_io_event, AgentCancellation, AgentDispatch,
-    AgentExecutionFinish, AgentExecutionStart, AgentRpcRequest, AgentRuntimeMetrics,
-};
-#[cfg(feature = "nexus-agent")]
 use std::collections::VecDeque;
+#[cfg(feature = "nexus-agent")]
+use std::panic::AssertUnwindSafe;
+#[cfg(feature = "nexus-e2e-host")]
+use std::sync::atomic::{AtomicBool, Ordering};
 
 #[cfg(feature = "nexus-frp-compat-smoke")]
 use nexus_client::tunnel::{
@@ -668,6 +674,7 @@ pub(super) async fn run_agent_socket_loop(
             return;
         }
         if let Err(error) = result {
+            cancel_all_active_agents();
             set_agent_health(AgentHealthState::Degraded);
             hbb_common::log::warn!("Nexus Agent Socket disconnected: {error}");
         }
@@ -841,6 +848,8 @@ async fn run_agent_socket_frames(
             if pending_registrations == 0 {
                 ready = true;
                 set_agent_health(AgentHealthState::Ready);
+                #[cfg(feature = "nexus-e2e-host")]
+                println!("NEXUS_E2E_AGENT_SOCKET_READY");
             }
             continue;
         }
@@ -880,6 +889,12 @@ async fn run_agent_socket_frames(
                 .send_text(send_agent_socket_ack(&ack_id, accepted))
                 .await
                 .map_err(|_| "Nexus Agent Socket acknowledgment failed".to_string())?;
+        }
+        #[cfg(feature = "nexus-e2e-host")]
+        if accepted && take_e2e_agent_socket_drop() {
+            wait_for_e2e_agent_socket_drop_ready().await;
+            println!("NEXUS_E2E_AGENT_SOCKET_DROPPED");
+            return Err("Nexus E2E injected Agent Socket loss".into());
         }
     }
 }
@@ -925,18 +940,76 @@ fn launch_dispatched_agent(
     };
     let control_plane_url = control_plane_url.to_string();
     let machine_id = machine_id.to_string();
+    let panic_report = dispatch.clone();
+    let panic_control_plane_url = control_plane_url.clone();
     hbb_common::tokio::spawn(async move {
-        run_dispatched_agent(
-            control_plane_url,
-            machine_id,
-            dispatch,
-            cancellation,
-            job_cancellation,
-        )
+        // Own the admission slot before any fallible or injected work. A panic
+        // before run_dispatched_agent starts must not leave the Host busy.
+        let _active = ActiveAgentCancellationGuard(dispatch.execution_id.clone());
+        let result = AssertUnwindSafe(async move {
+            #[cfg(feature = "nexus-e2e-host")]
+            if take_e2e_agent_task_panic() {
+                panic!("NEXUS_E2E_PANIC_AGENT_TASK_ONCE injected panic");
+            }
+            run_dispatched_agent(
+                control_plane_url,
+                machine_id,
+                dispatch,
+                cancellation,
+                job_cancellation,
+            )
+            .await;
+        })
+        .catch_unwind()
         .await;
+        if result.is_err() {
+            hbb_common::log::error!(
+                "Nexus Agent execution task panicked; preserving the RustDesk host"
+            );
+            let _ = report_agent_execution_finish(
+                &panic_control_plane_url,
+                &panic_report,
+                "failed",
+                None,
+                Some("agent_task_panicked"),
+            )
+            .await;
+        }
+        // Release the admission slot before waking the queue consumer.  The
+        // consumer may immediately launch the next dispatch; notifying first
+        // creates a race where it observes this task as still active and has
+        // no later Socket event to retry the queued item.
+        drop(_active);
         let _ = completed_sender.send(());
     });
     true
+}
+
+#[cfg(feature = "nexus-e2e-host")]
+fn take_e2e_agent_task_panic() -> bool {
+    static AVAILABLE: AtomicBool = AtomicBool::new(true);
+    std::env::var("NEXUS_E2E_PANIC_AGENT_TASK_ONCE").as_deref() == Ok("1")
+        && AVAILABLE.swap(false, Ordering::SeqCst)
+}
+
+#[cfg(feature = "nexus-e2e-host")]
+fn take_e2e_agent_socket_drop() -> bool {
+    static AVAILABLE: AtomicBool = AtomicBool::new(true);
+    std::env::var("NEXUS_E2E_DROP_AGENT_SOCKET_AFTER_DISPATCH_ONCE").as_deref() == Ok("1")
+        && AVAILABLE.swap(false, Ordering::SeqCst)
+}
+
+#[cfg(feature = "nexus-e2e-host")]
+async fn wait_for_e2e_agent_socket_drop_ready() {
+    let Ok(path) = std::env::var("NEXUS_E2E_AGENT_SOCKET_DROP_READY_FILE") else {
+        return;
+    };
+    for _ in 0..100 {
+        if std::path::Path::new(&path).exists() {
+            return;
+        }
+        hbb_common::tokio::time::sleep(Duration::from_millis(50)).await;
+    }
 }
 
 #[cfg(feature = "nexus-agent")]
@@ -1003,7 +1076,6 @@ async fn run_dispatched_agent(
     cancellation: hbb_common::tokio_util::sync::CancellationToken,
     job_cancellation: hbb_common::tokio_util::sync::CancellationToken,
 ) {
-    let _active = ActiveAgentCancellationGuard(dispatch.execution_id.clone());
     let Ok(job) = agent_job_from_dispatch(&dispatch, &machine_id) else {
         let _ = report_agent_execution_finish(
             &control_plane_url,
@@ -1096,10 +1168,6 @@ async fn run_dispatched_agent(
     };
     #[cfg(feature = "nexus-native-tunnel")]
     drop(tunnel);
-    // Release the per-Host admission before finish triggers an in-memory
-    // retry scheduler tick. A retry receives a fresh execution/grant and
-    // must not be rejected while this completed child still holds the guard.
-    drop(_active);
     let _ =
         report_agent_execution_finish(&control_plane_url, &dispatch, status, exit_code, error_code)
             .await;
@@ -4034,6 +4102,24 @@ mod tests {
             "second-execution".to_string(),
         ));
         drop(first);
+    }
+
+    #[cfg(feature = "nexus-e2e-host")]
+    #[test]
+    fn injected_agent_task_panic_releases_the_active_execution_slot() {
+        let execution_id = "panic-cleanup-regression";
+        let cancellation =
+            super::register_agent_cancellation(execution_id).expect("register active execution");
+        let panic = std::panic::catch_unwind(|| {
+            let _active = super::ActiveAgentCancellationGuard(execution_id.to_string());
+            panic!("injected Agent task panic");
+        });
+        assert!(panic.is_err());
+        drop(cancellation);
+        assert!(super::register_agent_cancellation(execution_id).is_some());
+        drop(super::ActiveAgentCancellationGuard(
+            execution_id.to_string(),
+        ));
     }
 
     #[cfg(feature = "nexus-agent")]

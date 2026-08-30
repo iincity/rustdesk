@@ -9,7 +9,10 @@ use std::{
     collections::{HashMap, HashSet},
     fs,
     path::Path,
-    sync::{Mutex, OnceLock},
+    sync::{
+        atomic::{AtomicU64, Ordering},
+        Mutex, OnceLock,
+    },
 };
 /// Returns the optional registration metadata for the existing RustDesk
 /// rendezvous message. The extension is advisory; the internal registration
@@ -20,7 +23,8 @@ pub(crate) fn native_registration_extension(
 ) -> Option<hbb_common::rendezvous_proto::NexusRegistration> {
     static REGISTRATION: OnceLock<Option<hbb_common::rendezvous_proto::NexusRegistration>> =
         OnceLock::new();
-    REGISTRATION
+    static REGISTRATION_SEQUENCE: AtomicU64 = AtomicU64::new(0);
+    let mut registration = REGISTRATION
         .get_or_init(|| {
             let control_plane = std::env::var("NEXUS_CONTROL_PLANE_URL").ok()?;
             let registration_token = std::env::var("NEXUS_RUSTDESK_REGISTRATION_TOKEN").ok()?;
@@ -39,11 +43,19 @@ pub(crate) fn native_registration_extension(
                 capabilities,
                 capability_digest: format_hex(&capability_digest),
                 boot_id: format_hex(&hbb_common::get_uuid()),
-                sequence: 1,
                 ..Default::default()
             })
         })
-        .clone()
+        .clone()?;
+    // Keep boot_id stable for this process while advancing the registration
+    // sequence on every RegisterPeer projection.
+    registration.sequence = REGISTRATION_SEQUENCE
+        .fetch_update(Ordering::Relaxed, Ordering::Relaxed, |current| {
+            current.checked_add(1)
+        })
+        .ok()?
+        .checked_add(1)?;
+    Some(registration)
 }
 
 /// Builds an execution-scoped PortForward context from deployment-injected
@@ -238,7 +250,26 @@ fn active_tunnel_sessions() -> &'static Mutex<ActiveTunnelSessions> {
 pub(crate) fn register_native_tunnel_session(
     target: &(String, i32),
 ) -> Option<NativeTunnelSessionCancellation> {
-    let context = native_port_forward_context(target)?;
+    register_admitted_nexus_tunnel_session(&native_port_forward_context(target)?)
+}
+
+/// Registers a Host-admitted Nexus context without consulting the local
+/// credential store. The Host has already verified its signature and target;
+/// this only gives its live raw session the same precise revoke handling as a
+/// Client-initiated direct/KCP session.
+#[cfg(feature = "nexus-native-tunnel")]
+pub(crate) fn register_admitted_nexus_tunnel_session(
+    context: &hbb_common::message_proto::NexusPortForwardContext,
+) -> Option<NativeTunnelSessionCancellation> {
+    // Keep the revoke check and insertion under the same lock order as
+    // apply_desired_state_revocation, so a revoked grant cannot race back into
+    // the active-session registry after its cancellation pass.
+    let state = revocation_state().lock().ok()?;
+    if state.grant_ids.contains(&context.grant_id)
+        || state.session_ids.contains(&context.session_id)
+    {
+        return None;
+    }
     let (cancel_tx, cancel) = oneshot::channel();
     let mut sessions = active_tunnel_sessions().lock().ok()?;
     sessions.next_id = sessions.next_id.wrapping_add(1);
@@ -246,8 +277,8 @@ pub(crate) fn register_native_tunnel_session(
     sessions.entries.insert(
         id,
         ActiveTunnelSession {
-            grant_id: context.grant_id,
-            session_id: context.session_id,
+            grant_id: context.grant_id.clone(),
+            session_id: context.session_id.clone(),
             cancel: cancel_tx,
         },
     );
@@ -267,6 +298,13 @@ impl NativeTunnelSessionCancellation {
 #[cfg(not(feature = "nexus-native-tunnel"))]
 pub(crate) fn register_native_tunnel_session(
     _target: &(String, i32),
+) -> Option<NativeTunnelSessionCancellation> {
+    None
+}
+
+#[cfg(not(feature = "nexus-native-tunnel"))]
+pub(crate) fn register_admitted_nexus_tunnel_session(
+    _context: &hbb_common::message_proto::NexusPortForwardContext,
 ) -> Option<NativeTunnelSessionCancellation> {
     None
 }
@@ -448,7 +486,8 @@ mod tests {
         active_tunnel_sessions, apply_desired_state_revocation, cancel_active_tunnel_sessions,
         decode_hex, execution_port_forward_contexts, install_execution_port_forward_credential,
         native_port_forward_context, native_registration_extension, read_port_forward_credential,
-        register_native_tunnel_session, remove_execution_port_forward_context, target_digest,
+        register_admitted_nexus_tunnel_session, register_native_tunnel_session,
+        remove_execution_port_forward_context, target_digest,
     };
     use hbb_common::{
         message_proto::NexusPortForwardContext,
@@ -630,6 +669,40 @@ mod tests {
     }
 
     #[test]
+    fn host_admitted_session_is_revoked_without_a_local_credential() {
+        let context = NexusPortForwardContext {
+            grant_id: "host-only-grant".into(),
+            session_id: "host-only-session".into(),
+            ..Default::default()
+        };
+        let unrelated = NexusPortForwardContext {
+            grant_id: "legacy-port-forward-grant".into(),
+            session_id: "remote-session".into(),
+            ..Default::default()
+        };
+        let mut host_session = register_admitted_nexus_tunnel_session(&context).unwrap();
+        let mut unaffected = register_admitted_nexus_tunnel_session(&unrelated).unwrap();
+
+        cancel_active_tunnel_sessions(
+            &HashSet::from(["host-only-grant".to_owned()]),
+            &HashSet::new(),
+        );
+
+        Runtime::new().unwrap().block_on(async {
+            assert!(
+                timeout(Duration::from_millis(100), host_session.cancelled())
+                    .await
+                    .is_ok()
+            );
+            assert!(timeout(Duration::from_millis(10), unaffected.cancelled())
+                .await
+                .is_err());
+        });
+        drop(host_session);
+        drop(unaffected);
+    }
+
+    #[test]
     fn native_registration_extension_uses_the_existing_register_peer_metadata() {
         let previous_url = std::env::var_os("NEXUS_CONTROL_PLANE_URL");
         let previous_token = std::env::var_os("NEXUS_RUSTDESK_REGISTRATION_TOKEN");
@@ -647,7 +720,9 @@ mod tests {
         );
         assert_eq!(registration.capability_digest.len(), 64);
         assert!(!registration.boot_id.is_empty());
-        assert_eq!(registration.sequence, 1);
+        let next = native_registration_extension().expect("native extension");
+        assert_eq!(next.boot_id, registration.boot_id);
+        assert!(next.sequence > registration.sequence);
         match previous_url {
             Some(value) => std::env::set_var("NEXUS_CONTROL_PLANE_URL", value),
             None => std::env::remove_var("NEXUS_CONTROL_PLANE_URL"),

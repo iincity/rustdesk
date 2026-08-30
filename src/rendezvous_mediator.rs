@@ -887,6 +887,18 @@ mod tests {
         assert_eq!(extension.protocol_version, 1);
         assert_eq!(extension.capabilities.len(), 3);
         assert_eq!(extension.capability_digest.len(), 64);
+
+        let next_message = RendezvousMediator::register_peer_message("native-device".into(), 8);
+        let Some(rendezvous_message::Union::RegisterPeer(next_registration)) = next_message.union
+        else {
+            panic!("next register peer message");
+        };
+        let next_extension = next_registration
+            .nexus_registration
+            .0
+            .expect("next Nexus extension");
+        assert_eq!(next_extension.boot_id, extension.boot_id);
+        assert!(next_extension.sequence > extension.sequence);
     }
 }
 

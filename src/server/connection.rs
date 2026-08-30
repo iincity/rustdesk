@@ -60,7 +60,7 @@ use serde_json::{json, value::Value};
 #[cfg(not(any(target_os = "android", target_os = "ios")))]
 use std::sync::atomic::Ordering;
 use std::{
-    collections::HashSet,
+    collections::{HashMap, HashSet},
     net::Ipv6Addr,
     num::NonZeroI64,
     path::PathBuf,
@@ -80,6 +80,8 @@ const FAILURE_IDX_ID_WHITELIST: usize = 2;
 // How long a rejection counts, so also how long a blocked address stays blocked. Longer
 // throttles enumeration harder; shorter limits collateral on whitelisted neighbours.
 const ID_WHITELIST_FAILURE_DECAY_MINUTES: i32 = 10;
+// Bound replay state so a long-running client cannot grow it without limit.
+const NEXUS_PORT_FORWARD_NONCE_CAPACITY: usize = 4096;
 
 lazy_static::lazy_static! {
     // [0] password, [1] 2FA, [2] ID whitelist.
@@ -90,7 +92,7 @@ lazy_static::lazy_static! {
     static ref ALIVE_CONNS: Arc::<Mutex<Vec<i32>>> = Default::default();
     pub static ref AUTHED_CONNS: Arc::<Mutex<Vec<AuthedConn>>> = Default::default();
     pub static ref CONTROL_PERMISSIONS_ARRAY: Arc::<Mutex<Vec<(i32, ControlPermissions)>>> = Default::default();
-    static ref NEXUS_PORT_FORWARD_NONCES: Arc::<Mutex<HashSet<Vec<u8>>>> = Default::default();
+    static ref NEXUS_PORT_FORWARD_NONCES: Arc::<Mutex<HashMap<Vec<u8>, i64>>> = Default::default();
     // Serialize connection-manager discovery/spawn. Multiple native sessions can
     // authenticate concurrently; without this guard they all observe a missing
     // `_cm` socket and race to create the same Unix IPC endpoint.
@@ -334,6 +336,8 @@ pub struct Connection {
     terminal: bool,
     port_forward_socket: Option<Framed<TcpStream, BytesCodec>>,
     port_forward_address: String,
+    #[cfg(feature = "nexus-native-tunnel")]
+    nexus_tunnel_session_cancellation: Option<crate::nexus::NativeTunnelSessionCancellation>,
     tx_to_cm: mpsc::UnboundedSender<ipc::Data>,
     authorized: bool,
     require_2fa: Option<totp_rs::TOTP>,
@@ -541,6 +545,8 @@ impl Connection {
             terminal: false,
             port_forward_socket: None,
             port_forward_address: "".to_owned(),
+            #[cfg(feature = "nexus-native-tunnel")]
+            nexus_tunnel_session_cancellation: None,
             tx_to_cm,
             authorized: false,
             keyboard: Self::permission(keys::OPTION_ENABLE_KEYBOARD, &control_permissions),
@@ -1301,8 +1307,17 @@ impl Connection {
             log::info!("Running port forwarding loop");
             self.stream.set_raw();
             let mut hbbs_rx = crate::hbbs_http::sync::signal_receiver();
+            #[cfg(feature = "nexus-native-tunnel")]
+            let nexus_tunnel_revocation =
+                Self::wait_for_nexus_tunnel_revocation(&mut self.nexus_tunnel_session_cancellation);
+            #[cfg(not(feature = "nexus-native-tunnel"))]
+            let nexus_tunnel_revocation = Self::wait_for_nexus_tunnel_revocation();
+            tokio::pin!(nexus_tunnel_revocation);
             loop {
                 tokio::select! {
+                    _ = &mut nexus_tunnel_revocation => {
+                        bail!("Nexus tunnel grant revoked");
+                    }
                     Some(data) = rx_from_cm.recv() => {
                         match data {
                             ipc::Data::Close => {
@@ -1360,6 +1375,21 @@ impl Connection {
             }
         }
         Ok(())
+    }
+
+    #[cfg(feature = "nexus-native-tunnel")]
+    async fn wait_for_nexus_tunnel_revocation(
+        cancellation: &mut Option<crate::nexus::NativeTunnelSessionCancellation>,
+    ) {
+        match cancellation.as_mut() {
+            Some(cancellation) => cancellation.cancelled().await,
+            None => std::future::pending::<()>().await,
+        }
+    }
+
+    #[cfg(not(feature = "nexus-native-tunnel"))]
+    async fn wait_for_nexus_tunnel_revocation() {
+        std::future::pending::<()>().await;
     }
 
     async fn send_permission(&mut self, permission: Permission, enabled: bool) {
@@ -1800,14 +1830,39 @@ impl Connection {
     fn consume_nexus_port_forward_context(
         context: &hbb_common::message_proto::NexusPortForwardContext,
     ) -> bool {
+        let now = get_time();
         NEXUS_PORT_FORWARD_NONCES
             .lock()
-            .map(|mut seen| seen.insert(context.nonce.to_vec()))
+            .map(|mut seen| {
+                Self::consume_bounded_nexus_nonce(
+                    &mut seen,
+                    context.nonce.as_ref(),
+                    context.expires_at,
+                    now,
+                )
+            })
             .unwrap_or(false)
     }
 
-    fn consume_nexus_port_forward_grant(&self) -> bool {
-        let Some(login_request::Union::PortForward(mut forward)) = self.lr.union.clone() else {
+    fn consume_bounded_nexus_nonce(
+        seen: &mut HashMap<Vec<u8>, i64>,
+        nonce: &[u8],
+        expires_at: i64,
+        now: i64,
+    ) -> bool {
+        seen.retain(|_, expiry| *expiry > now);
+        if expires_at <= now
+            || seen.contains_key(nonce)
+            || seen.len() >= NEXUS_PORT_FORWARD_NONCE_CAPACITY
+        {
+            return false;
+        }
+        seen.insert(nonce.to_vec(), expires_at);
+        true
+    }
+
+    fn consume_nexus_port_forward_grant(union: Option<&login_request::Union>) -> bool {
+        let Some(login_request::Union::PortForward(mut forward)) = union.cloned() else {
             return false;
         };
         let Some(context) = forward.nexus_context.as_ref().cloned() else {
@@ -2973,15 +3028,36 @@ impl Connection {
                 crate::get_builtin_option(keys::OPTION_ALLOW_LOGON_SCREEN_PASSWORD) == "Y"
                     && is_logon();
 
-            let nexus_port_forward_grant = self.consume_nexus_port_forward_grant();
             let has_nexus_port_forward_context = matches!(
                 self.lr.union.as_ref(),
                 Some(login_request::Union::PortForward(forward)) if forward.nexus_context.is_some()
             );
+            #[cfg(feature = "nexus-native-tunnel")]
+            let nexus_port_forward_grant =
+                Self::consume_nexus_port_forward_grant(self.lr.union.as_ref());
+            #[cfg(not(feature = "nexus-native-tunnel"))]
+            let nexus_port_forward_grant = false;
             if has_nexus_port_forward_context && !nexus_port_forward_grant {
                 self.send_login_error("Invalid or expired Nexus tunnel grant")
                     .await;
                 return false;
+            }
+            #[cfg(feature = "nexus-native-tunnel")]
+            if nexus_port_forward_grant {
+                let Some(login_request::Union::PortForward(forward)) = self.lr.union.as_ref()
+                else {
+                    return false;
+                };
+                let Some(context) = forward.nexus_context.as_ref() else {
+                    return false;
+                };
+                let Some(cancellation) =
+                    crate::nexus::register_admitted_nexus_tunnel_session(context)
+                else {
+                    self.send_login_error("Revoked Nexus tunnel grant").await;
+                    return false;
+                };
+                self.nexus_tunnel_session_cancellation = Some(cancellation);
             }
 
             if !nexus_port_forward_grant
@@ -7709,6 +7785,48 @@ mod test {
     }
 
     #[test]
+    fn nexus_nonce_replay_state_expires_and_rejects_when_full() {
+        let now = 10_000;
+        let mut seen = HashMap::new();
+        assert!(!Connection::consume_bounded_nexus_nonce(
+            &mut seen,
+            b"expired",
+            now - 1,
+            now
+        ));
+        seen.insert(b"stale".to_vec(), now - 1);
+        assert!(Connection::consume_bounded_nexus_nonce(
+            &mut seen,
+            b"fresh",
+            now + 1_000,
+            now
+        ));
+        assert!(!seen.contains_key(b"stale".as_slice()));
+        assert!(!Connection::consume_bounded_nexus_nonce(
+            &mut seen,
+            b"fresh",
+            now + 2_000,
+            now
+        ));
+
+        seen.clear();
+        for index in 0..NEXUS_PORT_FORWARD_NONCE_CAPACITY {
+            assert!(Connection::consume_bounded_nexus_nonce(
+                &mut seen,
+                &index.to_be_bytes(),
+                now + 1_000,
+                now
+            ));
+        }
+        assert!(!Connection::consume_bounded_nexus_nonce(
+            &mut seen,
+            b"over-capacity",
+            now + 1_000,
+            now
+        ));
+    }
+
+    #[test]
     fn signed_nexus_port_forward_context_rejects_tampering() {
         let (public_key, secret_key) = sign::gen_keypair();
         std::env::set_var("NEXUS_TUNNEL_SIGNING_KEY_ID", "test-key");
@@ -7764,8 +7882,41 @@ mod test {
             &missing_signature,
             addr
         ));
-        context.target_digest.push('0');
-        assert!(!Connection::verify_nexus_port_forward_signature(&context));
+
+        for clear_required_field in [
+            |context: &mut NexusPortForwardContext| context.key_id.clear(),
+            |context: &mut NexusPortForwardContext| context.source_device_uid.clear(),
+            |context: &mut NexusPortForwardContext| context.publishing_device_uid.clear(),
+            |context: &mut NexusPortForwardContext| context.tenant_ref.clear(),
+            |context: &mut NexusPortForwardContext| context.relay_pool_id.clear(),
+            |context: &mut NexusPortForwardContext| context.relay_node_id.clear(),
+        ] {
+            let mut missing_identity = forward.clone();
+            clear_required_field(missing_identity.nexus_context.as_mut().unwrap());
+            assert!(!Connection::validate_nexus_port_forward_context(
+                &missing_identity,
+                addr
+            ));
+            assert!(!Connection::consume_nexus_port_forward_grant(Some(
+                &login_request::Union::PortForward(missing_identity)
+            )));
+        }
+
+        assert!(!Connection::consume_nexus_port_forward_grant(Some(
+            &login_request::Union::PortForward(missing_signature)
+        )));
+        let mut tampered = context.clone();
+        let mut tampered_proof = tampered.admission_proof.to_vec();
+        tampered_proof[0] ^= 1;
+        tampered.admission_proof = tampered_proof.into();
+        assert!(!Connection::verify_nexus_port_forward_signature(&tampered));
+        assert!(Connection::consume_nexus_port_forward_grant(Some(
+            &login_request::Union::PortForward(forward.clone())
+        )));
+        assert!(!Connection::consume_nexus_port_forward_grant(Some(
+            &login_request::Union::PortForward(forward.clone())
+        )));
+        assert!(!Connection::consume_nexus_port_forward_grant(None));
         std::env::remove_var("NEXUS_TUNNEL_SIGNING_KEY_ID");
         std::env::remove_var("NEXUS_TUNNEL_SIGNING_PUBLIC_KEY_HEX");
         assert!(!Connection::validate_nexus_port_forward_context(
