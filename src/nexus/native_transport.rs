@@ -89,8 +89,15 @@ pub(crate) fn apply_desired_state_revocation(
         return;
     }
     state.version = revocation.version;
-    state.grant_ids = revocation.revoked_grant_ids.iter().cloned().collect();
-    state.session_ids = revocation.revoked_session_ids.iter().cloned().collect();
+    // Revocation is monotonic at the client boundary. A newer snapshot may
+    // be incomplete during recovery, so never let it resurrect an older
+    // grant/session by replacing the local deny sets.
+    state
+        .grant_ids
+        .extend(revocation.revoked_grant_ids.iter().cloned());
+    state
+        .session_ids
+        .extend(revocation.revoked_session_ids.iter().cloned());
     cancel_active_tunnel_sessions(&state.grant_ids, &state.session_ids);
 }
 
@@ -595,6 +602,14 @@ mod tests {
             version: u64::MAX - 1,
             revoked_grant_ids: vec!["grant-revoked".into()],
             revoked_session_ids: Vec::new(),
+        });
+        assert!(native_port_forward_context(&target).is_none());
+
+        // A newer but partial snapshot must not resurrect an older revoke.
+        apply_desired_state_revocation(&nexus_client::desired_state::DesiredStateRevocation {
+            version: u64::MAX,
+            revoked_grant_ids: Vec::new(),
+            revoked_session_ids: vec!["another-session".into()],
         });
         assert!(native_port_forward_context(&target).is_none());
         remove_execution_port_forward_context(&target);

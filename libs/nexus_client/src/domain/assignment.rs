@@ -140,7 +140,7 @@ impl TunnelDataPlaneAssignment {
             let service = desired
                 .services
                 .iter()
-                .find(|service| service.name == route.service)
+                .find(|service| service.service_id == route.service)
                 .ok_or_else(|| {
                     ConfigCompileError::InvalidDesiredState(ConfigError::UnknownRouteService(
                         route.service.clone(),

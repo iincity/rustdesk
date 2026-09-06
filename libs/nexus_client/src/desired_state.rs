@@ -6,12 +6,15 @@
 use serde::Deserialize;
 use sha2::{Digest, Sha256};
 
-use crate::tunnel::{
-    ConfigVersion, ForwardProxyPlugin, ForwardProxyProtocol, Http2UpstreamPlugin,
-    Http2UpstreamProtocol, HttpsUpstreamPlugin, LocalAccessListener, LocalAccessProtocol,
-    OidcRelayCredentials, ProtectedAccess, RelayAssignment, StaticFilePlugin, TransportProtocol,
-    TunnelDataPlaneAssignment, TunnelDesiredState, TunnelMode, TunnelPolicy, TunnelRoute,
-    TunnelService, TunnelVisitor, UnixSocketPlugin, VisitorProtocol, XtcpNatProtocol,
+use crate::{
+    domain::{
+        ForwardProxyPlugin, ForwardProxyProtocol, Http2UpstreamPlugin, Http2UpstreamProtocol,
+        HttpsUpstreamPlugin, LocalAccessListener, LocalAccessProtocol, OidcRelayCredentials,
+        ProtectedAccess, RelayAssignment, StaticFilePlugin, TransportProtocol,
+        TunnelDataPlaneAssignment, TunnelDesiredState, TunnelMode, TunnelPolicy, TunnelRoute,
+        TunnelService, TunnelVisitor, UnixSocketPlugin, VisitorProtocol, XtcpNatProtocol,
+    },
+    protocol::ConfigVersion,
 };
 
 /// A Desired State accepted at the network boundary, together with its signed

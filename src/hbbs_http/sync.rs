@@ -420,10 +420,7 @@ mod tests {
         let verifier = switch_code_verifier(switch_code);
         assert_ne!(verifier, switch_code);
         assert_eq!(verifier, switch_code_verifier(switch_code));
-        assert_eq!(
-            verifier,
-            "dMIn3uiPe77XodFB5IKi7PrKJ7l7+zVquNn0ObSaHQc="
-        );
+        assert_eq!(verifier, "dMIn3uiPe77XodFB5IKi7PrKJ7l7+zVquNn0ObSaHQc=");
     }
 
     #[test]

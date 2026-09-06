@@ -1,4 +1,4 @@
-use crate::tunnel::ConfigVersion;
+use crate::protocol::ConfigVersion;
 use sha2::{Digest, Sha256};
 
 #[derive(Clone, Debug, Default, Eq, PartialEq)]

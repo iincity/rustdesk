@@ -2,9 +2,10 @@ use std::path::PathBuf;
 
 use crate::{
     agent::{AgentError, AgentJob, AgentLocalProxy, AgentProcess},
+    domain::{ApplyError, ConfigGeneration, Transition, TunnelDesiredState},
     identity::DeviceIdentity,
     status::{AgentHealthState, ClientStatus, HealthState},
-    tunnel::{ApplyError, ConfigGeneration, Transition, TunnelDesiredState, TunnelRuntime},
+    TunnelRuntime,
 };
 
 #[derive(Clone, Debug, Eq, PartialEq)]
@@ -119,7 +120,7 @@ impl NexusRuntime {
             .identity
             .device_uid
             .as_deref()
-            .map(crate::tunnel::derive_presence_device_id)
+            .map(crate::domain::derive_presence_device_id)
     }
 
     pub fn tunnel(&self) -> &TunnelRuntime {
@@ -254,7 +255,7 @@ mod tests {
                 }],
                 vec![TunnelRoute {
                     route_id: "route-ssh".into(),
-                    service: "ssh".into(),
+                    service: "service-ssh".into(),
                     remote_addr: "edge://ssh".into(),
                 }],
                 TunnelPolicy::default(),
@@ -297,7 +298,7 @@ mod tests {
         runtime.bind_device_uid("device-1");
         assert_eq!(
             runtime.presence_device_id(),
-            Some(crate::tunnel::derive_presence_device_id("device-1"))
+            Some(crate::domain::derive_presence_device_id("device-1"))
         );
     }
 

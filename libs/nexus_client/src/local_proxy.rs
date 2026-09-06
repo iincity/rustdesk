@@ -33,6 +33,8 @@ pub struct LocalProxyCapabilities {
 /// Agent: the Host supplies the already-authorized destination at creation.
 pub struct LoopbackProxy {
     endpoint: SocketAddr,
+    capabilities: Arc<LocalProxyCapabilities>,
+    execution_id: String,
     stopping: Arc<AtomicBool>,
     task: Option<JoinHandle<()>>,
 }
@@ -115,12 +117,20 @@ impl LoopbackProxy {
             .map_err(|_| "local proxy endpoint unavailable")?;
         let stopping = Arc::new(AtomicBool::new(false));
         let stop = Arc::clone(&stopping);
+        let task_capabilities = Arc::clone(&capabilities);
+        let task_capability = capability.clone();
         let task = thread::spawn(move || {
-            while !stop.load(Ordering::Relaxed) && capabilities.is_active(&capability.execution_id)
+            while !stop.load(Ordering::Relaxed)
+                && task_capabilities.is_active(&task_capability.execution_id)
             {
                 match listener.accept() {
                     Ok((client, _)) => {
-                        if authenticate_and_forward(client, &capabilities, &capability, target) {
+                        if authenticate_and_forward(
+                            client,
+                            &task_capabilities,
+                            &task_capability,
+                            target,
+                        ) {
                             return;
                         }
                     }
@@ -133,6 +143,8 @@ impl LoopbackProxy {
         });
         Ok(Self {
             endpoint,
+            capabilities,
+            execution_id: capability.execution_id,
             stopping,
             task: Some(task),
         })
@@ -146,6 +158,10 @@ impl LoopbackProxy {
 impl Drop for LoopbackProxy {
     fn drop(&mut self) {
         self.stopping.store(true, Ordering::Relaxed);
+        // Drop is also a terminal lifecycle boundary. Revoke an unconsumed
+        // capability so a late Agent connection cannot claim a proxy after
+        // its owner has gone away, and so the registry does not retain it.
+        self.capabilities.revoke(&self.execution_id);
         // A native PortForward peer may retain its reverse half after the
         // Agent has exited. Joining here would then block execution finish,
         // cancellation, and retries indefinitely. The thread owns only this
@@ -266,5 +282,20 @@ mod tests {
         assert_eq!(&echoed, b"ping!");
         assert!(!capabilities.consume("execution-a", &capability.value));
         echo.join().unwrap();
+    }
+
+    #[test]
+    fn dropping_proxy_revokes_unconsumed_capability() {
+        let target = TcpListener::bind("127.0.0.1:0").unwrap();
+        let capabilities = Arc::new(LocalProxyCapabilities::default());
+        let capability = capabilities.issue("execution-drop").unwrap();
+        let proxy = LoopbackProxy::start(
+            Arc::clone(&capabilities),
+            capability.clone(),
+            target.local_addr().unwrap(),
+        )
+        .unwrap();
+        drop(proxy);
+        assert!(!capabilities.consume("execution-drop", &capability.value));
     }
 }

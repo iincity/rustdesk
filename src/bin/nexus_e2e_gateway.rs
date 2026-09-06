@@ -7,6 +7,9 @@ fn main() {
         }
     }
     hbb_common::init_log(false, "nexus-e2e-gateway");
+    if let Ok(id) = std::env::var("NEXUS_E2E_IDENTITY_ID") {
+        hbb_common::config::Config::set_id(&id);
+    }
     if std::env::var("NEXUS_E2E_PRINT_IDENTITY").as_deref() == Ok("1") {
         let id = hbb_common::config::Config::get_id();
         let key_pair = hbb_common::config::Config::get_key_pair();

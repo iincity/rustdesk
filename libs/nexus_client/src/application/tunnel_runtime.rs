@@ -3,8 +3,11 @@
 use std::time::{SystemTime, UNIX_EPOCH};
 
 use crate::{
-    ApplyError, CompiledTunnelConfig, ConfigCompileError, ConfigNotice, Transition,
-    TunnelDataPlaneAssignment, TunnelDesiredState, TunnelMachine, TunnelState, TunnelStatus,
+    domain::{
+        ApplyError, CompiledTunnelConfig, ConfigCompileError, ConfigGeneration, Transition,
+        TunnelDataPlaneAssignment, TunnelDesiredState, TunnelMachine, TunnelState, TunnelStatus,
+    },
+    protocol::ConfigNotice,
 };
 
 use super::should_refresh_from_notice;
@@ -27,7 +30,7 @@ impl TunnelRuntime {
         self.machine.desired_state()
     }
     /// Returns the generation token required when an asynchronous data-plane task completes.
-    pub fn generation(&self) -> Option<crate::ConfigGeneration> {
+    pub fn generation(&self) -> Option<ConfigGeneration> {
         self.machine.generation()
     }
     pub fn metrics(&self) -> &TunnelMetrics {
@@ -80,7 +83,7 @@ impl TunnelRuntime {
     }
     pub fn on_activation_succeeded(
         &mut self,
-        generation: crate::ConfigGeneration,
+        generation: ConfigGeneration,
     ) -> Result<Transition, ApplyError> {
         let result = self.machine.on_activation_succeeded(generation);
         if result.is_ok() {
@@ -98,7 +101,7 @@ impl TunnelRuntime {
     }
     pub fn on_activation_failed(
         &mut self,
-        generation: crate::ConfigGeneration,
+        generation: ConfigGeneration,
     ) -> Result<Transition, ApplyError> {
         self.metrics.activation_started_at = None;
         self.metrics.errors += 1;
@@ -106,13 +109,13 @@ impl TunnelRuntime {
     }
     pub fn on_drain_complete(
         &mut self,
-        generation: crate::ConfigGeneration,
+        generation: ConfigGeneration,
     ) -> Result<Transition, ApplyError> {
         self.machine.on_drain_complete(generation)
     }
     pub fn on_retry_ready(
         &mut self,
-        generation: crate::ConfigGeneration,
+        generation: ConfigGeneration,
     ) -> Result<Transition, ApplyError> {
         self.machine.on_retry_ready(generation, now_secs())
     }
@@ -188,7 +191,7 @@ mod tests {
             }],
             vec![TunnelRoute {
                 route_id: "route-ssh".into(),
-                service: "ssh".into(),
+                service: "service-ssh".into(),
                 remote_addr: "edge://tenant-a/ssh".into(),
             }],
             TunnelPolicy::default(),

@@ -256,6 +256,18 @@ impl AgentProcess {
     }
 }
 
+impl Drop for AgentProcess {
+    fn drop(&mut self) {
+        // `Child` does not kill its process on drop.  Agent ownership ends at
+        // this boundary, so never leave a failed/cancelled execution running
+        // after an early return from the Host supervisor.
+        if self.child.try_wait().ok().flatten().is_none() {
+            let _ = self.child.kill();
+            let _ = self.child.wait();
+        }
+    }
+}
+
 fn drain_limited(mut reader: impl Read + Send + 'static) -> Receiver<Vec<u8>> {
     let (sender, receiver) = mpsc::sync_channel(1);
     thread::spawn(move || {
@@ -396,5 +408,46 @@ mod tests {
         assert!(exit.exit_code.is_some());
         #[cfg(not(windows))]
         assert_eq!(exit.exit_code, None, "SIGKILL has no POSIX exit code");
+    }
+
+    #[test]
+    fn dropping_running_agent_process_reaps_the_child() {
+        #[cfg(windows)]
+        let mut command = {
+            let mut command = Command::new("cmd");
+            command.args(["/c", "ping -n 30 127.0.0.1 > nul"]);
+            command
+        };
+        #[cfg(not(windows))]
+        let mut command = {
+            let mut command = Command::new("sh");
+            command.args(["-c", "sleep 30"]);
+            command
+        };
+        let child = command
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .spawn()
+            .expect("long-running child");
+        #[cfg(unix)]
+        let pid = child.id();
+        let process = AgentProcess {
+            child,
+            stdout: drain_limited(std::io::empty()),
+            stderr: drain_limited(std::io::empty()),
+            started_at: Instant::now(),
+            timeout: None,
+        };
+        drop(process);
+
+        #[cfg(unix)]
+        {
+            let status = Command::new("kill")
+                .args(["-0", &pid.to_string()])
+                .status()
+                .expect("probe child process");
+            assert!(!status.success(), "dropped Agent child is still alive");
+        }
     }
 }

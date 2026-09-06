@@ -466,17 +466,15 @@ impl TunnelDesiredState {
             if route.remote_addr.trim().is_empty() {
                 return Err(ConfigError::EmptyRemoteAddress(route.service.clone()));
             }
-            if !names.contains(route.service.as_str()) {
+            if !service_ids.contains(route.service.as_str()) {
                 return Err(ConfigError::UnknownRouteService(route.service.clone()));
             }
         }
         for service in &self.services {
             if let Some(access) = &service.protected_access {
-                if !self
-                    .routes
-                    .iter()
-                    .any(|route| route.route_id == access.route_id && route.service == service.name)
-                {
+                if !self.routes.iter().any(|route| {
+                    route.route_id == access.route_id && route.service == service.service_id
+                }) {
                     return Err(ConfigError::InvalidProtectedAccess(service.name.clone()));
                 }
             }
@@ -739,7 +737,7 @@ pub(super) mod tests {
             version,
             vec![TunnelService {
                 service_id: "service-rdp".into(),
-                name: "rdp".into(),
+                name: "Remote Desktop".into(),
                 local_addr: "127.0.0.1:3389".into(),
                 protocol: TransportProtocol::Tcp,
                 virtual_host: None,
@@ -747,7 +745,7 @@ pub(super) mod tests {
             }],
             vec![TunnelRoute {
                 route_id: "route-rdp".into(),
-                service: "rdp".into(),
+                service: "service-rdp".into(),
                 remote_addr: "edge://tenant-a/rdp".into(),
             }],
             TunnelPolicy::default(),
@@ -768,14 +766,17 @@ pub(super) mod tests {
             }],
             vec![TunnelRoute {
                 route_id: "route-ssh".into(),
-                service: "rdp".into(),
+                service: "service-rdp".into(),
                 remote_addr: "edge://tenant-a/ssh".into(),
             }],
             TunnelPolicy::default(),
         )
         .validate()
         .unwrap_err();
-        assert_eq!(error, ConfigError::UnknownRouteService("rdp".into()));
+        assert_eq!(
+            error,
+            ConfigError::UnknownRouteService("service-rdp".into())
+        );
     }
 
     #[test]
@@ -888,7 +889,7 @@ pub(super) mod tests {
         desired.services[0].protocol = TransportProtocol::Http;
         assert_eq!(
             desired.validate(),
-            Err(ConfigError::InvalidVirtualHost("rdp".into()))
+            Err(ConfigError::InvalidVirtualHost("Remote Desktop".into()))
         );
         desired.services[0].virtual_host = Some("rdp.example.test".into());
         let digest = desired.digest();
@@ -899,7 +900,7 @@ pub(super) mod tests {
         tcp.services[0].virtual_host = Some("rdp.example.test".into());
         assert_eq!(
             tcp.validate(),
-            Err(ConfigError::UnexpectedVirtualHost("rdp".into()))
+            Err(ConfigError::UnexpectedVirtualHost("Remote Desktop".into()))
         );
     }
 
@@ -909,7 +910,7 @@ pub(super) mod tests {
         state.services[0].protocol = TransportProtocol::Stcp;
         assert_eq!(
             state.validate(),
-            Err(ConfigError::MissingProtectedAccess("rdp".into()))
+            Err(ConfigError::MissingProtectedAccess("Remote Desktop".into()))
         );
         state.services[0].protected_access = Some(ProtectedAccess {
             secret: "0123456789abcdef".into(),
@@ -928,7 +929,9 @@ pub(super) mod tests {
         state.services[0].protocol = TransportProtocol::Tcp;
         assert_eq!(
             state.validate(),
-            Err(ConfigError::UnexpectedProtectedAccess("rdp".into()))
+            Err(ConfigError::UnexpectedProtectedAccess(
+                "Remote Desktop".into()
+            ))
         );
     }
 

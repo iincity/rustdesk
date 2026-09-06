@@ -1,10 +1,12 @@
 //! Thin adapter between RustDesk's native lifecycle and NexusFlow.
 
+#[cfg(all(feature = "nexus-agent", test))]
+use super::agent_host::remove_queued_agent;
 #[cfg(feature = "nexus-agent")]
 use super::agent_host::{
     cancel_active_agent, cancel_all_active_agents, enqueue_agent_dispatch,
     is_agent_execution_active, next_agent_socket_frame, register_agent_cancellation,
-    remove_queued_agent, retain_queued_agent, send_agent_socket_ack, send_agent_socket_event,
+    retain_queued_agent, send_agent_socket_ack, send_agent_socket_event,
     ActiveAgentCancellationGuard, AGENT_QUEUE_CAPACITY,
 };
 #[cfg(test)]
@@ -651,6 +653,8 @@ const AGENT_MAX_TIMEOUT_MS: u64 = 24 * 60 * 60 * 1_000;
 const AGENT_MAX_PROMPT_BYTES: usize = 64 * 1_024;
 #[cfg(feature = "nexus-agent")]
 const AGENT_FINISH_RETRY_DELAYS_SECS: [u64; 5] = [1, 2, 5, 10, 30];
+#[cfg(feature = "nexus-agent")]
+const AGENT_SOCKET_CREDENTIAL_REFRESH_ERROR: &str = "Nexus Agent Socket credential needs refresh";
 
 /// Keeps the machine-bound Agent channel independent from Presence. A broken
 /// task connection is retried with a fresh short-lived credential; it never
@@ -673,19 +677,36 @@ pub(super) async fn run_agent_socket_loop(
             set_agent_health(AgentHealthState::Stopping);
             return;
         }
+        if agent_socket_needs_credential_refresh(&result) {
+            // A scheduled lease rotation is not a control-channel failure.
+            // Running executions retain their Host-owned cancellation and the
+            // next loop immediately obtains the replacement socket token.
+            retry_secs = 1;
+            continue;
+        }
         if let Err(error) = result {
             cancel_all_active_agents();
             set_agent_health(AgentHealthState::Degraded);
             hbb_common::log::warn!("Nexus Agent Socket disconnected: {error}");
         }
         hbb_common::tokio::select! {
-            _ = cancellation.cancelled() => return,
+            _ = cancellation.cancelled() => {
+                set_agent_health(AgentHealthState::Stopping);
+                return;
+            },
             _ = hbb_common::tokio::time::sleep(Duration::from_secs(retry_secs)) => {}
         }
         retry_secs = retry_secs
             .saturating_mul(2)
             .clamp(1, AGENT_SOCKET_RETRY_MAX_SECS);
     }
+}
+
+#[cfg(feature = "nexus-agent")]
+fn agent_socket_needs_credential_refresh(result: &Result<(), String>) -> bool {
+    result
+        .as_ref()
+        .is_err_and(|error| error == AGENT_SOCKET_CREDENTIAL_REFRESH_ERROR)
 }
 
 #[cfg(feature = "nexus-agent")]
@@ -735,11 +756,16 @@ async fn run_agent_socket_session(
     let refresh_after = lease
         .expires_at
         .saturating_sub(hbb_common::get_time())
-        .saturating_sub(AGENT_SOCKET_REFRESH_SKEW_MS);
-    hbb_common::tokio::select! {
-        result = run_agent_socket_frames(&mut socket, control_plane_url, lease, cancellation) => result,
-        _ = hbb_common::tokio::time::sleep(Duration::from_millis(refresh_after as u64)) => Err("Nexus Agent Socket credential needs refresh".into()),
-    }
+        .saturating_sub(AGENT_SOCKET_REFRESH_SKEW_MS)
+        .max(0);
+    run_agent_socket_frames(
+        &mut socket,
+        control_plane_url,
+        lease,
+        cancellation,
+        Duration::from_millis(refresh_after as u64),
+    )
+    .await
 }
 
 #[cfg(feature = "nexus-agent")]
@@ -748,8 +774,15 @@ async fn run_agent_socket_frames(
     control_plane_url: &str,
     lease: MachineSocketLease,
     cancellation: hbb_common::tokio_util::sync::CancellationToken,
+    refresh_after: Duration,
 ) -> Result<(), String> {
-    let opening = next_agent_socket_frame(socket, &cancellation).await?;
+    let refresh_at = hbb_common::tokio::time::Instant::now() + refresh_after;
+    let opening = hbb_common::tokio::time::timeout_at(
+        refresh_at,
+        next_agent_socket_frame(socket, &cancellation),
+    )
+    .await
+    .map_err(|_| AGENT_SOCKET_CREDENTIAL_REFRESH_ERROR.to_string())??;
     if !opening.starts_with('0') {
         return Err("Nexus Agent Socket did not send an Engine.IO handshake".into());
     }
@@ -766,7 +799,12 @@ async fn run_agent_socket_frames(
         .map_err(|_| "Nexus Agent Socket authentication failed".to_string())?;
 
     loop {
-        let frame = next_agent_socket_frame(socket, &cancellation).await?;
+        let frame = hbb_common::tokio::time::timeout_at(
+            refresh_at,
+            next_agent_socket_frame(socket, &cancellation),
+        )
+        .await
+        .map_err(|_| AGENT_SOCKET_CREDENTIAL_REFRESH_ERROR.to_string())??;
         if frame == "2" {
             socket
                 .send_text("3")
@@ -807,7 +845,20 @@ async fn run_agent_socket_frames(
     set_agent_queue_depth(control_plane_url, 0);
     loop {
         let frame = hbb_common::tokio::select! {
-            _ = cancellation.cancelled() => return Err("Nexus Agent Socket cancelled".into()),
+            _ = hbb_common::tokio::time::sleep_until(refresh_at) => {
+                cancel_queued_agent_dispatches(
+                    control_plane_url,
+                    &mut queued,
+                    "agent_socket_credential_refresh",
+                );
+                set_agent_queue_depth(control_plane_url, 0);
+                return Err(AGENT_SOCKET_CREDENTIAL_REFRESH_ERROR.into());
+            },
+            _ = cancellation.cancelled() => {
+                cancel_queued_agent_dispatches(control_plane_url, &mut queued, "host_stopped");
+                set_agent_queue_depth(control_plane_url, 0);
+                return Err("Nexus Agent Socket cancelled".into());
+            },
             Some(()) = completed_receiver.recv() => {
                 if let Some(dispatch) = queued.pop_front() {
                     if !launch_dispatched_agent(
@@ -828,16 +879,47 @@ async fn run_agent_socket_frames(
                 continue;
             }
             frame = socket.next() => frame,
-        }
-        .ok_or_else(|| "Nexus Agent Socket closed".to_string())?
-        .map_err(|_| "Nexus Agent Socket read failed".to_string())?;
-        let frame = String::from_utf8(frame.to_vec())
-            .map_err(|_| "Nexus Agent Socket sent invalid UTF-8".to_string())?;
+        };
+        let frame = match frame {
+            Some(Ok(frame)) => frame,
+            None => {
+                cancel_queued_agent_dispatches(
+                    control_plane_url,
+                    &mut queued,
+                    "agent_socket_disconnected",
+                );
+                set_agent_queue_depth(control_plane_url, 0);
+                return Err("Nexus Agent Socket closed".into());
+            }
+            Some(Err(_)) => {
+                cancel_queued_agent_dispatches(
+                    control_plane_url,
+                    &mut queued,
+                    "agent_socket_disconnected",
+                );
+                set_agent_queue_depth(control_plane_url, 0);
+                return Err("Nexus Agent Socket read failed".into());
+            }
+        };
+        let frame = String::from_utf8(frame.to_vec()).map_err(|_| {
+            cancel_queued_agent_dispatches(
+                control_plane_url,
+                &mut queued,
+                "agent_socket_protocol_error",
+            );
+            set_agent_queue_depth(control_plane_url, 0);
+            "Nexus Agent Socket sent invalid UTF-8".to_string()
+        })?;
         if frame == "2" {
-            socket
-                .send_text("3")
-                .await
-                .map_err(|_| "Nexus Agent Socket heartbeat failed".to_string())?;
+            if socket.send_text("3").await.is_err() {
+                cancel_queued_agent_dispatches(
+                    control_plane_url,
+                    &mut queued,
+                    "agent_socket_disconnected",
+                );
+                set_agent_queue_depth(control_plane_url, 0);
+                return Err("Nexus Agent Socket heartbeat failed".into());
+            }
             continue;
         }
         let Some((ack_id, event, payload)) = parse_socket_io_event(&frame) else {
@@ -876,8 +958,11 @@ async fn run_agent_socket_frames(
                 Ok(request) if request.method == cancel_method => {
                     serde_json::from_value::<AgentCancellation>(request.params)
                         .map(|request| {
-                            remove_queued_agent(&mut queued, &request.execution_id)
-                                || cancel_active_agent(&request.execution_id)
+                            cancel_queued_agent_dispatch(
+                                control_plane_url,
+                                &mut queued,
+                                &request.execution_id,
+                            ) || cancel_active_agent(&request.execution_id)
                         })
                         .unwrap_or(false)
                 }
@@ -885,18 +970,83 @@ async fn run_agent_socket_frames(
             };
         set_agent_queue_depth(control_plane_url, queued.len());
         if let Some(ack_id) = ack_id {
-            socket
+            if socket
                 .send_text(send_agent_socket_ack(&ack_id, accepted))
                 .await
-                .map_err(|_| "Nexus Agent Socket acknowledgment failed".to_string())?;
+                .is_err()
+            {
+                cancel_queued_agent_dispatches(
+                    control_plane_url,
+                    &mut queued,
+                    "agent_socket_disconnected",
+                );
+                set_agent_queue_depth(control_plane_url, 0);
+                return Err("Nexus Agent Socket acknowledgment failed".into());
+            }
         }
         #[cfg(feature = "nexus-e2e-host")]
         if accepted && take_e2e_agent_socket_drop() {
             wait_for_e2e_agent_socket_drop_ready().await;
+            cancel_queued_agent_dispatches(
+                control_plane_url,
+                &mut queued,
+                "agent_socket_disconnected",
+            );
+            set_agent_queue_depth(control_plane_url, 0);
             println!("NEXUS_E2E_AGENT_SOCKET_DROPPED");
             return Err("Nexus E2E injected Agent Socket loss".into());
         }
     }
+}
+
+#[cfg(feature = "nexus-agent")]
+fn cancel_queued_agent_dispatches(
+    control_plane_url: &str,
+    queued: &mut VecDeque<AgentDispatch>,
+    error_code: &'static str,
+) {
+    for dispatch in queued.drain(..) {
+        let control_plane_url = control_plane_url.to_string();
+        hbb_common::tokio::spawn(async move {
+            let _ = report_agent_execution_finish(
+                &control_plane_url,
+                &dispatch,
+                "cancelled",
+                None,
+                Some(error_code),
+            )
+            .await;
+        });
+    }
+}
+
+#[cfg(feature = "nexus-agent")]
+fn cancel_queued_agent_dispatch(
+    control_plane_url: &str,
+    queued: &mut VecDeque<AgentDispatch>,
+    execution_id: &str,
+) -> bool {
+    let Some(index) = queued
+        .iter()
+        .position(|queued| queued.execution_id == execution_id)
+    else {
+        return false;
+    };
+    let Some(dispatch) = queued.remove(index) else {
+        return false;
+    };
+    let control_plane_url = control_plane_url.to_string();
+    hbb_common::tokio::spawn(async move {
+        let _ = report_agent_execution_finish(
+            &control_plane_url,
+            &dispatch,
+            "cancelled",
+            None,
+            Some("remote_cancelled_before_start"),
+        )
+        .await;
+    });
+    true
 }
 
 #[cfg(feature = "nexus-agent")]
@@ -1145,7 +1295,15 @@ async fn run_dispatched_agent(
         .await
         .is_err()
     {
-        let _ = process.cancel();
+        let exit = process.cancel().ok();
+        let _ = report_agent_execution_finish(
+            &control_plane_url,
+            &dispatch,
+            "failed",
+            exit.as_ref().and_then(|exit| exit.exit_code),
+            Some("agent_start_report_failed"),
+        )
+        .await;
         return;
     }
     let (status, exit_code, error_code) = loop {
@@ -1385,7 +1543,14 @@ async fn post_agent_execution(
     let body = serde_json::to_vec(payload).map_err(|_| "invalid Agent status".to_string())?;
     let signed = sign_control_plane_request("POST", path, &body).map_err(str::to_string)?;
     #[cfg(test)]
-    if control_plane_url == TEST_AGENT_CONTROL_PLANE_URL {
+    if control_plane_url == TEST_AGENT_START_FAILURE_CONTROL_PLANE_URL && path.ends_with("/start") {
+        return Err("injected Agent start report failure".into());
+    }
+    #[cfg(test)]
+    if matches!(
+        control_plane_url,
+        TEST_AGENT_CONTROL_PLANE_URL | TEST_AGENT_START_FAILURE_CONTROL_PLANE_URL
+    ) {
         test_agent_execution_reports()
             .lock()
             .map_err(|_| "Agent test report store unavailable".to_string())?
@@ -1417,6 +1582,9 @@ async fn post_agent_execution(
 
 #[cfg(test)]
 const TEST_AGENT_CONTROL_PLANE_URL: &str = "https://agent-loopback.test";
+
+#[cfg(test)]
+const TEST_AGENT_START_FAILURE_CONTROL_PLANE_URL: &str = "https://agent-start-failure.test";
 
 #[cfg(test)]
 fn test_agent_execution_reports() -> &'static Mutex<Vec<(String, Vec<u8>)>> {
@@ -4177,6 +4345,323 @@ mod tests {
 
     #[cfg(feature = "nexus-agent")]
     #[test]
+    fn scheduled_agent_socket_refresh_is_not_treated_as_failure() {
+        assert!(super::agent_socket_needs_credential_refresh(&Err(
+            super::AGENT_SOCKET_CREDENTIAL_REFRESH_ERROR.to_string()
+        )));
+        assert!(!super::agent_socket_needs_credential_refresh(&Err(
+            "Nexus Agent Socket closed".to_string()
+        )));
+        assert!(!super::agent_socket_needs_credential_refresh(&Ok(())));
+    }
+
+    #[cfg(feature = "nexus-agent")]
+    #[test]
+    fn agent_start_report_failure_still_reports_a_terminal_finish() {
+        struct PathRestore(Option<std::ffi::OsString>);
+        impl Drop for PathRestore {
+            fn drop(&mut self) {
+                match self.0.take() {
+                    Some(path) => std::env::set_var("PATH", path),
+                    None => std::env::remove_var("PATH"),
+                }
+            }
+        }
+
+        let config_dir = std::env::temp_dir().join(format!(
+            "nexus-agent-start-failure-{}",
+            hbb_common::get_time()
+        ));
+        let bin_dir = config_dir.join("bin");
+        std::fs::create_dir_all(&bin_dir).unwrap();
+        #[cfg(windows)]
+        let shim = bin_dir.join("codex.cmd");
+        #[cfg(not(windows))]
+        let shim = bin_dir.join("codex");
+        #[cfg(windows)]
+        std::fs::write(&shim, "@echo off\n:loop\ngoto loop\n").unwrap();
+        #[cfg(not(windows))]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            std::fs::write(&shim, "#!/bin/sh\nsleep 5\n").unwrap();
+            std::fs::set_permissions(&shim, std::fs::Permissions::from_mode(0o700)).unwrap();
+        }
+        let previous_path = std::env::var_os("PATH");
+        let mut paths = vec![bin_dir];
+        if let Some(path) = previous_path.as_deref() {
+            paths.extend(std::env::split_paths(path));
+        }
+        std::env::set_var("PATH", std::env::join_paths(paths).unwrap());
+        let _path_restore = PathRestore(previous_path);
+        let _runtime_guard = start_runtime("agent-start-failure", &config_dir);
+        bind_device_uid("device-start-failure").unwrap();
+        super::test_agent_execution_reports()
+            .lock()
+            .unwrap()
+            .clear();
+
+        let dispatch = super::AgentDispatch {
+            execution_id: "start-report-failure".into(),
+            dispatch_token: "dispatch-start-failure".into(),
+            tenant_id: "tenant-start-failure".into(),
+            provider: "codex".into(),
+            model: None,
+            prompt: "test-only".into(),
+            timeout_ms: 5_000,
+            tunnel_access: false,
+        };
+        let runtime = hbb_common::tokio::runtime::Runtime::new().unwrap();
+        runtime.block_on(super::run_dispatched_agent(
+            super::TEST_AGENT_START_FAILURE_CONTROL_PLANE_URL.into(),
+            "machine-start-failure".into(),
+            dispatch,
+            hbb_common::tokio_util::sync::CancellationToken::new(),
+            hbb_common::tokio_util::sync::CancellationToken::new(),
+        ));
+
+        let reports = super::test_agent_execution_reports()
+            .lock()
+            .unwrap()
+            .clone();
+        assert_eq!(reports.len(), 1);
+        assert!(reports[0].0.ends_with("/finish"));
+        let finish: serde_json::Value = serde_json::from_slice(&reports[0].1).unwrap();
+        assert_eq!(finish["status"], "failed");
+        assert_eq!(finish["errorCode"], "agent_start_report_failed");
+        drop(_runtime_guard);
+        let _ = std::fs::remove_dir_all(config_dir);
+    }
+
+    #[cfg(feature = "nexus-agent")]
+    #[test]
+    fn cancelling_queued_agent_reports_cancelled_before_start() {
+        let config_dir = std::env::temp_dir().join(format!(
+            "nexus-agent-queued-cancel-{}",
+            hbb_common::get_time()
+        ));
+        let _runtime_guard = super::start_runtime("agent-queued-cancel", &config_dir);
+        super::bind_device_uid("device-queued-cancel").unwrap();
+        let runtime = hbb_common::tokio::runtime::Runtime::new().unwrap();
+        runtime.block_on(async {
+            super::test_agent_execution_reports()
+                .lock()
+                .unwrap()
+                .clear();
+            let mut queued = std::collections::VecDeque::new();
+            let dispatch = super::AgentDispatch {
+                execution_id: "queued-cancel".into(),
+                dispatch_token: "queued-token".into(),
+                tenant_id: "queued-tenant".into(),
+                provider: "codex".into(),
+                model: None,
+                prompt: "not started".into(),
+                timeout_ms: 1_000,
+                tunnel_access: false,
+            };
+            assert!(super::enqueue_agent_dispatch(&mut queued, dispatch));
+            assert!(super::cancel_queued_agent_dispatch(
+                super::TEST_AGENT_CONTROL_PLANE_URL,
+                &mut queued,
+                "queued-cancel"
+            ));
+            for _ in 0..20 {
+                if !super::test_agent_execution_reports()
+                    .lock()
+                    .unwrap()
+                    .is_empty()
+                {
+                    break;
+                }
+                hbb_common::tokio::time::sleep(Duration::from_millis(5)).await;
+            }
+            let reports = super::test_agent_execution_reports()
+                .lock()
+                .unwrap()
+                .clone();
+            assert_eq!(reports.len(), 1);
+            assert!(reports[0].0.ends_with("/finish"));
+            let finish: serde_json::Value = serde_json::from_slice(&reports[0].1).unwrap();
+            assert_eq!(finish["status"], "cancelled");
+            assert_eq!(finish["errorCode"], "remote_cancelled_before_start");
+        });
+        drop(_runtime_guard);
+        let _ = std::fs::remove_dir_all(config_dir);
+    }
+
+    #[cfg(feature = "nexus-agent")]
+    #[test]
+    fn disconnecting_agent_socket_reports_all_queued_dispatches_cancelled() {
+        let config_dir = std::env::temp_dir().join(format!(
+            "nexus-agent-socket-disconnect-{}",
+            hbb_common::get_time()
+        ));
+        let _runtime_guard = super::start_runtime("agent-socket-disconnect", &config_dir);
+        super::bind_device_uid("device-socket-disconnect").unwrap();
+        let runtime = hbb_common::tokio::runtime::Runtime::new().unwrap();
+        runtime.block_on(async {
+            super::test_agent_execution_reports()
+                .lock()
+                .unwrap()
+                .clear();
+            let mut queued = std::collections::VecDeque::new();
+            for execution_id in ["queued-disconnect-1", "queued-disconnect-2"] {
+                let dispatch = super::AgentDispatch {
+                    execution_id: execution_id.into(),
+                    dispatch_token: format!("token-{execution_id}"),
+                    tenant_id: "disconnect-tenant".into(),
+                    provider: "codex".into(),
+                    model: None,
+                    prompt: "not started".into(),
+                    timeout_ms: 1_000,
+                    tunnel_access: false,
+                };
+                assert!(super::enqueue_agent_dispatch(&mut queued, dispatch));
+            }
+            super::cancel_queued_agent_dispatches(
+                super::TEST_AGENT_CONTROL_PLANE_URL,
+                &mut queued,
+                "agent_socket_disconnected",
+            );
+            assert!(queued.is_empty());
+            for _ in 0..20 {
+                if super::test_agent_execution_reports().lock().unwrap().len() == 2 {
+                    break;
+                }
+                hbb_common::tokio::time::sleep(Duration::from_millis(5)).await;
+            }
+            let reports = super::test_agent_execution_reports()
+                .lock()
+                .unwrap()
+                .clone();
+            assert_eq!(reports.len(), 2);
+            for (_, body) in reports {
+                let finish: serde_json::Value = serde_json::from_slice(&body).unwrap();
+                assert_eq!(finish["status"], "cancelled");
+                assert_eq!(finish["errorCode"], "agent_socket_disconnected");
+            }
+        });
+        drop(_runtime_guard);
+        let _ = std::fs::remove_dir_all(config_dir);
+    }
+
+    #[cfg(feature = "nexus-agent")]
+    #[test]
+    fn refreshing_agent_socket_terminates_queued_dispatches() {
+        let config_dir = std::env::temp_dir().join(format!(
+            "nexus-agent-socket-refresh-{}",
+            hbb_common::get_time()
+        ));
+        let _runtime_guard = super::start_runtime("agent-socket-refresh", &config_dir);
+        super::bind_device_uid("device-socket-refresh").unwrap();
+        let active = super::register_agent_cancellation("active-during-refresh").unwrap();
+        let runtime = hbb_common::tokio::runtime::Runtime::new().unwrap();
+        runtime.block_on(async {
+            super::test_agent_execution_reports()
+                .lock()
+                .unwrap()
+                .clear();
+            let listener = hbb_common::tokio::net::TcpListener::bind("127.0.0.1:0")
+                .await
+                .unwrap();
+            let address = listener.local_addr().unwrap();
+            let server = hbb_common::tokio::spawn(async move {
+                let (stream, _) = listener.accept().await.unwrap();
+                let mut socket = super::WsFramedStream::accept(stream).await.unwrap();
+                socket.send_text("0{\"sid\":\"refresh\"}").await.unwrap();
+                let _auth = socket.next().await.unwrap().unwrap();
+                socket.send_text("40{\"sid\":\"socket\"}").await.unwrap();
+                let _register = socket.next().await.unwrap().unwrap();
+                socket.send_text("42[\"rpc-registered\",{}]").await.unwrap();
+                let _cancel_register = socket.next().await.unwrap().unwrap();
+                socket.send_text("42[\"rpc-registered\",{}]").await.unwrap();
+                socket
+                    .send_text(
+                        "421[\"rpc-request\",{\"method\":\"machine-refresh:orchestrator-dispatch\",\"params\":{\"executionId\":\"queued-refresh\",\"dispatchToken\":\"token-refresh\",\"tenantId\":\"tenant-refresh\",\"provider\":\"codex\",\"prompt\":\"not started\",\"timeoutMs\":1000}}]",
+                    )
+                    .await
+                    .unwrap();
+                let ack = String::from_utf8(socket.next().await.unwrap().unwrap().to_vec()).unwrap();
+                assert_eq!(ack, "431[{\"accepted\":true}]");
+                hbb_common::tokio::time::sleep(Duration::from_millis(100)).await;
+            });
+            let mut client =
+                super::WsFramedStream::new(format!("ws://{address}"), None, None, 1_000)
+                    .await
+                    .unwrap();
+            let result = super::run_agent_socket_frames(
+                &mut client,
+                super::TEST_AGENT_CONTROL_PLANE_URL,
+                super::MachineSocketLease {
+                    token: "loopback-token".into(),
+                    machine_id: "machine-refresh".into(),
+                    expires_at: hbb_common::get_time() + 60_000,
+                },
+                hbb_common::tokio_util::sync::CancellationToken::new(),
+                Duration::from_millis(20),
+            )
+            .await;
+            assert_eq!(
+                result.unwrap_err(),
+                "Nexus Agent Socket credential needs refresh"
+            );
+            server.await.unwrap();
+
+            for _ in 0..20 {
+                if super::test_agent_execution_reports()
+                    .lock()
+                    .unwrap()
+                    .iter()
+                    .any(|(path, _)| path.ends_with("/queued-refresh/finish"))
+                {
+                    break;
+                }
+                hbb_common::tokio::time::sleep(Duration::from_millis(5)).await;
+            }
+        });
+        let reports = super::test_agent_execution_reports()
+            .lock()
+            .unwrap()
+            .clone();
+        let (_, body) = reports
+            .iter()
+            .find(|(path, _)| path.ends_with("/queued-refresh/finish"))
+            .expect("queued dispatch has a terminal finish");
+        let finish: serde_json::Value = serde_json::from_slice(body).unwrap();
+        assert_eq!(finish["status"], "cancelled");
+        assert_eq!(finish["errorCode"], "agent_socket_credential_refresh");
+        drop(active);
+        drop(super::ActiveAgentCancellationGuard(
+            "active-during-refresh".to_string(),
+        ));
+        drop(_runtime_guard);
+        let _ = std::fs::remove_dir_all(config_dir);
+    }
+
+    #[cfg(feature = "nexus-agent")]
+    #[test]
+    fn cancelling_agent_socket_retry_projects_stopping_health() {
+        let config_dir = std::env::temp_dir().join(format!(
+            "nexus-agent-socket-stop-{}",
+            hbb_common::get_time()
+        ));
+        let _runtime_guard = super::start_runtime("agent-socket-stop", &config_dir);
+        let cancellation = hbb_common::tokio_util::sync::CancellationToken::new();
+        cancellation.cancel();
+        let runtime = hbb_common::tokio::runtime::Runtime::new().unwrap();
+        runtime.block_on(super::run_agent_socket_loop(
+            "http://invalid".into(),
+            cancellation,
+        ));
+        assert_eq!(
+            super::status_snapshot().unwrap().agent_health,
+            super::AgentHealthState::Stopping
+        );
+        drop(_runtime_guard);
+        let _ = std::fs::remove_dir_all(config_dir);
+    }
+
+    #[cfg(feature = "nexus-agent")]
+    #[test]
     fn agent_socket_loopback_performs_websocket_engineio_and_socketio_ack() {
         let runtime = hbb_common::tokio::runtime::Runtime::new().unwrap();
         runtime.block_on(async {
@@ -4228,6 +4713,7 @@ mod tests {
                     expires_at: hbb_common::get_time() + 60_000,
                 },
                 hbb_common::tokio_util::sync::CancellationToken::new(),
+                Duration::from_secs(60),
             )
             .await;
             assert!(result.is_err(), "server closes after the expected ACK");
@@ -4310,6 +4796,7 @@ mod tests {
                     expires_at: hbb_common::get_time() + 60_000,
                 },
                 hbb_common::tokio_util::sync::CancellationToken::new(),
+                Duration::from_secs(60),
             )
             .await;
             assert!(result.is_err(), "server closes after the dispatch ACK");

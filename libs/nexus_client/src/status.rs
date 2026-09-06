@@ -1,4 +1,4 @@
-use crate::tunnel::TunnelStatus;
+use crate::domain::TunnelStatus;
 
 #[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
 pub enum HealthState {

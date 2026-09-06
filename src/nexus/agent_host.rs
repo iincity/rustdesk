@@ -124,6 +124,7 @@ pub(super) fn enqueue_agent_dispatch(
     true
 }
 
+#[cfg(test)]
 pub(super) fn remove_queued_agent(
     queued: &mut std::collections::VecDeque<AgentDispatch>,
     execution_id: &str,

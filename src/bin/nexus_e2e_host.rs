@@ -21,6 +21,9 @@ fn main() {
         }
     }
     hbb_common::init_log(false, "nexus-e2e-host");
+    if let Ok(id) = std::env::var("NEXUS_E2E_IDENTITY_ID") {
+        hbb_common::config::Config::set_id(&id);
+    }
     if std::env::args()
         .skip(1)
         .any(|arg| arg == "--cm" || arg == "--cm-no-ui")
