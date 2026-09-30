@@ -1,5 +1,5 @@
 #[cfg(feature = "nexus-native-tunnel")]
-use hbb_common::sha2::Digest;
+use hbb_common::sha2::{Digest, Sha256};
 #[cfg(feature = "nexus-native-tunnel")]
 use hbb_common::tokio::sync::oneshot;
 #[cfg(feature = "nexus-native-tunnel")]
@@ -9,11 +9,16 @@ use std::{
     collections::{HashMap, HashSet},
     fs,
     path::Path,
+    sync::Arc,
     sync::{
         atomic::{AtomicU64, Ordering},
+        mpsc::{channel, Receiver, Sender},
         Mutex, OnceLock,
     },
+    thread,
 };
+#[cfg(feature = "nexus-native-tunnel")]
+use uuid::Uuid;
 /// Returns the optional registration metadata for the existing RustDesk
 /// rendezvous message. The extension is advisory; the internal registration
 /// token is never placed on the wire and the native registration path remains
@@ -213,6 +218,9 @@ fn native_port_forward_context_is_revoked(
 pub(crate) struct NativeTunnelSessionCancellation {
     id: u64,
     cancel: oneshot::Receiver<()>,
+    stop: Arc<std::sync::atomic::AtomicBool>,
+    context: hbb_common::message_proto::NexusPortForwardContext,
+    reporter: Arc<NativeSessionReporter>,
 }
 
 #[cfg(feature = "nexus-native-tunnel")]
@@ -225,6 +233,9 @@ impl NativeTunnelSessionCancellation {
 #[cfg(feature = "nexus-native-tunnel")]
 impl Drop for NativeTunnelSessionCancellation {
     fn drop(&mut self) {
+        self.stop.store(true, Ordering::Release);
+        self.reporter
+            .report("close", &self.context, &self.context.source_device_uid);
         if let Ok(mut sessions) = active_tunnel_sessions().lock() {
             sessions.entries.remove(&self.id);
         }
@@ -239,10 +250,190 @@ struct ActiveTunnelSession {
 }
 
 #[cfg(feature = "nexus-native-tunnel")]
+struct NativeSessionEvent {
+    path: String,
+    context: hbb_common::message_proto::NexusPortForwardContext,
+    device_uid: String,
+    boot_id: String,
+    sequence: u64,
+}
+
+#[cfg(feature = "nexus-native-tunnel")]
+struct NativeSessionReporter {
+    sender: Sender<NativeSessionEvent>,
+    boot_id: String,
+    next_sequence: AtomicU64,
+}
+
+#[cfg(feature = "nexus-native-tunnel")]
+impl NativeSessionReporter {
+    fn new(boot_id: String) -> Arc<Self> {
+        let (sender, receiver) = channel();
+        thread::spawn(move || report_native_session_events(receiver));
+        Arc::new(Self {
+            sender,
+            boot_id,
+            next_sequence: AtomicU64::new(0),
+        })
+    }
+
+    fn report(
+        &self,
+        path: &str,
+        context: &hbb_common::message_proto::NexusPortForwardContext,
+        device_uid: &str,
+    ) -> u64 {
+        let sequence = self.next_sequence.fetch_add(1, Ordering::Relaxed) + 1;
+        if self
+            .sender
+            .send(NativeSessionEvent {
+                path: path.to_owned(),
+                context: context.clone(),
+                device_uid: device_uid.to_owned(),
+                boot_id: self.boot_id.clone(),
+                sequence,
+            })
+            .is_err()
+        {
+            hbb_common::log::warn!("Native session report queue disconnected; sequence={sequence}");
+        }
+        sequence
+    }
+}
+
+#[cfg(feature = "nexus-native-tunnel")]
 #[derive(Default)]
 struct ActiveTunnelSessions {
     next_id: u64,
     entries: HashMap<u64, ActiveTunnelSession>,
+}
+
+#[cfg(feature = "nexus-native-tunnel")]
+fn report_native_session_events(receiver: Receiver<NativeSessionEvent>) {
+    for event in receiver {
+        report_native_session_event(
+            &event.path,
+            &event.context,
+            &event.device_uid,
+            &event.boot_id,
+            event.sequence,
+        );
+    }
+}
+
+#[cfg(feature = "nexus-native-tunnel")]
+fn report_native_session_event(
+    path: &str,
+    context: &hbb_common::message_proto::NexusPortForwardContext,
+    device_uid: &str,
+    boot_id: &str,
+    sequence: u64,
+) {
+    let (Ok(base_url), Ok(token), Ok(signing_key)) = (
+        std::env::var("NEXUS_CONTROL_PLANE_URL"),
+        std::env::var("NEXUS_RUSTDESK_REGISTRATION_TOKEN"),
+        std::env::var("NEXUS_RUSTDESK_REGISTRATION_SIGNING_KEY"),
+    ) else {
+        hbb_common::log::warn!("Native session report skipped: configuration missing");
+        return;
+    };
+    if base_url.trim().is_empty() || token.trim().is_empty() || signing_key.trim().is_empty() {
+        hbb_common::log::warn!("Native session report skipped: configuration empty");
+        return;
+    }
+    let body = serde_json::json!({
+        "sessionId": context.session_id,
+        "tenantId": context.tenant_ref,
+        "sourceDeviceUid": context.source_device_uid,
+        "targetDeviceUid": context.publishing_device_uid,
+        "deviceUid": device_uid,
+        "transport": "unknown",
+        "relayNodeId": context.relay_node_id,
+        "externalSessionId": context.session_id,
+        "bootId": boot_id,
+        "version": crate::VERSION,
+        "observedAt": (hbb_common::get_time() as i64) * 1000,
+        "eventId": format!("client-{path}-{}", Uuid::new_v4()),
+        "sequence": sequence,
+        "source": "client",
+        "payloadDigest": "native-client-v1"
+    });
+    let endpoint = format!(
+        "{}/v1/internal/rustdesk/sessions/{path}",
+        base_url.trim_end_matches('/')
+    );
+    let Ok(body) = serde_json::to_vec(&body) else {
+        hbb_common::log::warn!("Native session report serialization failed; sequence={sequence}");
+        return;
+    };
+    let Ok(client) = reqwest::blocking::Client::builder()
+        .no_proxy()
+        .redirect(reqwest::redirect::Policy::none())
+        .timeout(std::time::Duration::from_secs(2))
+        .build()
+    else {
+        hbb_common::log::warn!("Native session report client initialization failed");
+        return;
+    };
+    // Retries reuse the event identity; fresh nonces preserve replay protection.
+    for attempt in 1..=3 {
+        let timestamp = (hbb_common::get_time() as i64) * 1000;
+        let nonce = Uuid::new_v4().simple().to_string();
+        let signature = session_hmac(signing_key.as_bytes(), timestamp, &nonce, &body);
+        let response = client
+            .post(&endpoint)
+            .header("x-nexus-presence-token", &token)
+            .header("x-nexus-registration-timestamp", timestamp)
+            .header("x-nexus-registration-nonce", nonce)
+            .header("x-nexus-registration-signature", signature)
+            .header(reqwest::header::CONTENT_TYPE, "application/json")
+            .body(body.clone())
+            .send();
+        let status = response.as_ref().ok().map(|response| response.status());
+        if status.is_some_and(|status| status.is_success()) {
+            return;
+        }
+        let retryable = match response {
+            Ok(response) => {
+                response.status().as_u16() == 429 || response.status().is_server_error()
+            }
+            Err(error) => {
+                error.is_timeout() || error.is_connect() || error.is_request() || error.is_body()
+            }
+        };
+        // Never log response bodies, URLs or reqwest errors containing credentials.
+        hbb_common::log::warn!("Native session report failed; sequence={sequence} attempt={attempt} status={:?} retryable={retryable}", status.map(|status| status.as_u16()));
+        if !retryable || attempt == 3 {
+            return;
+        }
+        thread::sleep(std::time::Duration::from_millis(250 * attempt));
+    }
+}
+
+#[cfg(feature = "nexus-native-tunnel")]
+fn session_hmac(key: &[u8], timestamp: i64, nonce: &str, body: &[u8]) -> String {
+    let mut key_block = [0u8; 64];
+    if key.len() > 64 {
+        key_block[..32].copy_from_slice(&Sha256::digest(key));
+    } else {
+        key_block[..key.len()].copy_from_slice(key);
+    }
+    let mut inner_pad = [0x36u8; 64];
+    let mut outer_pad = [0x5cu8; 64];
+    for index in 0..64 {
+        inner_pad[index] ^= key_block[index];
+        outer_pad[index] ^= key_block[index];
+    }
+    let mut inner = Sha256::new();
+    inner.update(inner_pad);
+    inner.update(b"nexusflow-rustdesk-session-v1");
+    inner.update(timestamp.to_le_bytes());
+    inner.update(nonce.as_bytes());
+    inner.update(body);
+    let mut digest = Sha256::new();
+    digest.update(outer_pad);
+    digest.update(inner.finalize());
+    hex::encode(digest.finalize())
 }
 
 #[cfg(feature = "nexus-native-tunnel")]
@@ -278,6 +469,26 @@ pub(crate) fn register_admitted_nexus_tunnel_session(
         return None;
     }
     let (cancel_tx, cancel) = oneshot::channel();
+    let stop = Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let reporter = NativeSessionReporter::new(format_hex(&hbb_common::get_uuid()));
+    reporter.report("open", context, &context.source_device_uid);
+    reporter.report("active", context, &context.source_device_uid);
+    let heartbeat_stop = Arc::clone(&stop);
+    let heartbeat_context = context.clone();
+    let heartbeat_reporter = Arc::clone(&reporter);
+    thread::spawn(move || {
+        while !heartbeat_stop.load(std::sync::atomic::Ordering::Acquire) {
+            thread::sleep(std::time::Duration::from_secs(30));
+            if heartbeat_stop.load(std::sync::atomic::Ordering::Acquire) {
+                break;
+            }
+            heartbeat_reporter.report(
+                "heartbeat",
+                &heartbeat_context,
+                &heartbeat_context.source_device_uid,
+            );
+        }
+    });
     let mut sessions = active_tunnel_sessions().lock().ok()?;
     sessions.next_id = sessions.next_id.wrapping_add(1);
     let id = sessions.next_id;
@@ -289,7 +500,13 @@ pub(crate) fn register_admitted_nexus_tunnel_session(
             cancel: cancel_tx,
         },
     );
-    Some(NativeTunnelSessionCancellation { id, cancel })
+    Some(NativeTunnelSessionCancellation {
+        id,
+        cancel,
+        stop,
+        context: context.clone(),
+        reporter,
+    })
 }
 
 #[cfg(not(feature = "nexus-native-tunnel"))]
@@ -494,7 +711,8 @@ mod tests {
         decode_hex, execution_port_forward_contexts, install_execution_port_forward_credential,
         native_port_forward_context, native_registration_extension, read_port_forward_credential,
         register_admitted_nexus_tunnel_session, register_native_tunnel_session,
-        remove_execution_port_forward_context, target_digest,
+        remove_execution_port_forward_context, report_native_session_event, session_hmac,
+        target_digest, NativeSessionReporter,
     };
     use hbb_common::{
         message_proto::NexusPortForwardContext,
@@ -715,6 +933,146 @@ mod tests {
         });
         drop(host_session);
         drop(unaffected);
+    }
+
+    #[test]
+    fn native_session_reporter_uses_one_boot_and_monotonic_sequences() {
+        let reporter = NativeSessionReporter::new("boot-fixed".into());
+        let context = NexusPortForwardContext::default();
+        assert_eq!(reporter.boot_id, "boot-fixed");
+        assert_eq!(reporter.report("open", &context, "source"), 1);
+        assert_eq!(reporter.report("active", &context, "source"), 2);
+        assert_eq!(reporter.report("close", &context, "source"), 3);
+    }
+
+    #[test]
+    fn native_session_reporter_preserves_events_when_sender_outpaces_network() {
+        let (sender, receiver) = std::sync::mpsc::channel();
+        let reporter = NativeSessionReporter {
+            sender,
+            boot_id: "boot-fixed".into(),
+            next_sequence: std::sync::atomic::AtomicU64::new(0),
+        };
+        let context = NexusPortForwardContext::default();
+        for sequence in 1..=20 {
+            assert_eq!(reporter.report("heartbeat", &context, "source"), sequence);
+        }
+        assert_eq!(receiver.try_iter().count(), 20);
+    }
+
+    #[test]
+    fn native_session_reporting_retries_transient_failures_without_changing_identity() {
+        for statuses in [
+            vec![Some(503), Some(429), Some(204)],
+            vec![None, Some(201)],
+            vec![Some(400)],
+            vec![Some(503), Some(503), Some(503)],
+        ] {
+            let requests = native_session_reporting_requests(&statuses);
+            assert_eq!(requests.len(), statuses.len());
+            let mut nonces = HashSet::new();
+            for (headers, body) in &requests {
+                assert_eq!(body, &requests[0].1);
+                let timestamp = headers["x-nexus-registration-timestamp"].parse().unwrap();
+                let nonce = &headers["x-nexus-registration-nonce"];
+                assert!(nonces.insert(nonce));
+                assert_eq!(
+                    headers["x-nexus-registration-signature"],
+                    session_hmac(b"test-key", timestamp, nonce, body)
+                );
+                let event: serde_json::Value = serde_json::from_slice(body).unwrap();
+                assert_eq!(event["sequence"], 7);
+                assert_eq!(event["bootId"], "test-boot");
+                assert_eq!(event["transport"], "unknown");
+                assert!(event["eventId"]
+                    .as_str()
+                    .unwrap()
+                    .starts_with("client-open-"));
+            }
+        }
+    }
+
+    fn native_session_reporting_requests(
+        statuses: &[Option<u16>],
+    ) -> Vec<(std::collections::HashMap<String, String>, Vec<u8>)> {
+        use std::io::{BufRead, BufReader, Read, Write};
+        use std::net::TcpListener;
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        listener.set_nonblocking(true).unwrap();
+        let endpoint = format!("http://{}", listener.local_addr().unwrap());
+        let statuses = statuses.to_vec();
+        let server = std::thread::spawn(move || {
+            let mut requests = Vec::new();
+            let deadline = std::time::Instant::now() + Duration::from_secs(4);
+            for status in statuses {
+                let mut stream = loop {
+                    match listener.accept() {
+                        Ok((stream, _)) => break stream,
+                        Err(error) if error.kind() == std::io::ErrorKind::WouldBlock => {
+                            if std::time::Instant::now() >= deadline {
+                                return requests;
+                            }
+                            std::thread::sleep(Duration::from_millis(10));
+                        }
+                        Err(error) => panic!("loopback accept: {error}"),
+                    }
+                };
+                stream
+                    .set_read_timeout(Some(Duration::from_secs(2)))
+                    .unwrap();
+                let mut reader = BufReader::new(stream.try_clone().unwrap());
+                let mut line = String::new();
+                reader.read_line(&mut line).unwrap();
+                assert!(line.starts_with("POST /v1/internal/rustdesk/sessions/open "));
+                let mut headers = std::collections::HashMap::new();
+                loop {
+                    line.clear();
+                    reader.read_line(&mut line).unwrap();
+                    if line == "\r\n" {
+                        break;
+                    }
+                    let (name, value) = line.split_once(':').unwrap();
+                    headers.insert(name.to_ascii_lowercase(), value.trim().to_owned());
+                }
+                let mut body = vec![0; headers["content-length"].parse::<usize>().unwrap()];
+                reader.read_exact(&mut body).unwrap();
+                requests.push((headers, body));
+                if let Some(status) = status {
+                    write!(
+                        stream,
+                        "HTTP/1.1 {status} Test\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"
+                    )
+                    .unwrap();
+                }
+            }
+            requests
+        });
+        let config = [
+            ("NEXUS_CONTROL_PLANE_URL", endpoint.as_str()),
+            ("NEXUS_RUSTDESK_REGISTRATION_TOKEN", "test-token"),
+            ("NEXUS_RUSTDESK_REGISTRATION_SIGNING_KEY", "test-key"),
+        ];
+        let previous: Vec<_> = config
+            .iter()
+            .map(|(name, _)| std::env::var_os(name))
+            .collect();
+        for (name, value) in config {
+            std::env::set_var(name, value);
+        }
+        report_native_session_event(
+            "open",
+            &NexusPortForwardContext::default(),
+            "source",
+            "test-boot",
+            7,
+        );
+        for ((name, _), value) in config.into_iter().zip(previous) {
+            match value {
+                Some(value) => std::env::set_var(name, value),
+                None => std::env::remove_var(name),
+            }
+        }
+        server.join().unwrap()
     }
 
     #[test]

@@ -618,7 +618,7 @@ pub async fn start_server(is_server: bool, no_server: bool) {
             // Nexus is optional to the upstream remote-desktop service. An
             // incomplete deployment configuration must fail closed instead of
             // guessing identities or authenticated network endpoints.
-            Err(error) => log::warn!("Nexus Tunnel host service disabled: {error}"),
+            Err(error) => log::info!("Nexus Tunnel host service disabled: {error}"),
         }
         crate::common::set_server_running(true);
         std::thread::spawn(move || {
@@ -686,7 +686,10 @@ pub async fn start_server(is_server: bool, no_server: bool) {
                 crate::ipc::client_get_hwcodec_config_thread(0);
             }
             Err(err) => {
-                log::info!("server not started: {err:?}, no_server: {no_server}");
+                // A missing named pipe is the expected first-run result before this
+                // process becomes the host service. Keep it as a concise state change,
+                // rather than presenting normal startup as a server failure.
+                log::info!("main IPC unavailable ({err}); starting host service");
                 if no_server {
                     hbb_common::sleep(1.0).await;
                     std::thread::spawn(|| start_server(false, true));

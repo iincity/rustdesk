@@ -121,7 +121,10 @@ ringbuf = "0.3"
 
 [target.'cfg(not(any(target_os = "android", target_os = "ios")))'.dependencies]
 mac_address = "1.1"
-sciter-rs = { git = "https://github.com/rustdesk-org/rust-sciter", branch = "dyn" }
+# The upstream dyn branch represents C bit flags as enums and combines them
+# with transmute.  Newer Rust releases reject those non-variant enum values at
+# runtime, so use the ABI-compatible local maintenance copy.
+sciter-rs = { path = "libs/rust-sciter" }
 sys-locale = "0.3"
 enigo = { path = "libs/enigo", features = [ "with_serde" ] }
 clipboard = { path = "libs/clipboard" }

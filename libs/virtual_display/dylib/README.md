@@ -21,12 +21,16 @@ This lib uses [this project](https://github.com/rustdesk-org/RustDeskIddDriver) 
 - [x] 19041
 - [x] 19043
 
-### win7
+### Windows 7
 
-TODO
+Not supported. This implementation depends on the Windows 10 Indirect Display Driver Model (IddCx) path, and Windows 7 is outside this library's support matrix.
 
 [WDDM](https://docs.microsoft.com/en-us/windows-hardware/drivers/display/windows-vista-display-driver-model-design-guide).
 
 ## X11
 
+Not supported by this dylib. It currently contains only the Windows 10 virtual display implementation.
+
 ## macOS
+
+Not supported by this dylib. It currently contains only the Windows 10 virtual display implementation.

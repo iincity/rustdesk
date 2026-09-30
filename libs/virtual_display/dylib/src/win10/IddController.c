@@ -14,6 +14,7 @@ typedef struct DeviceCreateCallbackContext
     HANDLE hEvent;
     SW_DEVICE_LIFETIME* lifetime;
     HRESULT hrCreateResult;
+    HRESULT hrLifetimeResult;
 } DeviceCreateCallbackContext;
 
 const GUID GUID_DEVINTERFACE_IDD_DRIVER_DEVICE = \
@@ -262,7 +263,7 @@ BOOL DeviceCreateWithLifetime(SW_DEVICE_LIFETIME *lifetime, PHSWDEVICE hSwDevice
         return FALSE;
     }
 
-    DeviceCreateCallbackContext callbackContext = { hEvent, lifetime, E_FAIL, };
+    DeviceCreateCallbackContext callbackContext = { hEvent, lifetime, E_FAIL, S_OK, };
 
     SW_DEVICE_CREATE_INFO createInfo = { 0 };
     PCWSTR description = L"RustDesk Idd Driver";
@@ -350,8 +351,14 @@ BOOL DeviceCreateWithLifetime(SW_DEVICE_LIFETIME *lifetime, PHSWDEVICE hSwDevice
     }
     else
     {
-        LPSTR errorString = formatErrorString((DWORD)callbackContext.hrCreateResult);
-        SetLastMsg("Failed DeviceCreate SwDeviceCreate, hrCreateResult 0x%lx, %s", callbackContext.hrCreateResult, errorString == NULL ? "(NULL)\n" : errorString);
+        HRESULT failureResult = callbackContext.hrLifetimeResult == S_OK
+            ? callbackContext.hrCreateResult
+            : callbackContext.hrLifetimeResult;
+        LPSTR errorString = formatErrorString((DWORD)failureResult);
+        SetLastMsg("Failed DeviceCreate %s, hresult 0x%lx, %s",
+            callbackContext.hrLifetimeResult == S_OK ? "SwDeviceCreate" : "SwDeviceSetLifetime",
+            failureResult,
+            errorString == NULL ? "(NULL)\n" : errorString);
         if (errorString != NULL)
         {
             LocalFree(errorString);
@@ -620,7 +627,14 @@ CreationCallback(
                 HRESULT result = SwDeviceSetLifetime(hSwDevice, *callbackContext->lifetime);
                 if (FAILED(result))
                 {
-                    // TODO: debug log error here
+                    callbackContext->hrLifetimeResult = result;
+                    callbackContext->hrCreateResult = result;
+                    LPSTR errorString = formatErrorString((DWORD)result);
+                    SetLastMsg("Failed DeviceCreate SwDeviceSetLifetime, hresult 0x%lx, %s", result, errorString == NULL ? "(NULL)\n" : errorString);
+                    if (errorString != NULL)
+                    {
+                        LocalFree(errorString);
+                    }
                 }
             }
         }

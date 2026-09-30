@@ -2493,7 +2493,9 @@ pub async fn test_ipv6() -> Option<tokio::task::JoinHandle<()>> {
             }
         }
         Err(e) => {
-            log::warn!("Failed to bind IPv6 socket: {}", e);
+            // IPv6 punch-through is optional. IPv4 NAT traversal continues when an
+            // IPv6-only STUN lookup is unavailable on this network.
+            log::debug!("IPv6 NAT probe unavailable: {e}");
         }
     }
     // Interestingly, on my macOS, sometimes my ipv6 works, sometimes not (test with ping6 or https://test-ipv6.com/).
@@ -2545,7 +2547,7 @@ pub async fn test_ipv6() -> Option<tokio::task::JoinHandle<()>> {
                 );
             }
             Err(e) => {
-                log::error!("Failed to get public IPv6 address: {}", e);
+                log::debug!("IPv6 public-address probe unavailable: {e}");
             }
         };
     }))
