@@ -96,7 +96,7 @@ impl HeadlessPortForwardInterface {
         conn_type: hbb_common::rendezvous_proto::ConnType,
     ) -> Self {
         let mut handler = crate::client::LoginConfigHandler::default();
-        handler.initialize(id, conn_type, None, force_relay, None, None, None);
+        handler.initialize(id, conn_type, None, force_relay, None, None, None, "");
         Self {
             lch: Arc::new(RwLock::new(handler)),
         }
@@ -117,23 +117,24 @@ impl crate::client::Interface for HeadlessPortForwardInterface {
         false
     }
 
-    fn handle_peer_info(&self, peer_info: hbb_common::message_proto::PeerInfo) {
+    fn handle_peer_info(&self, peer_info: base::message_proto::PeerInfo) {
         self.lch.write().unwrap().handle_peer_info(&peer_info);
     }
 
     fn set_multiple_windows_session(
         &self,
-        _sessions: Vec<hbb_common::message_proto::WindowsSession>,
+        _sessions: Vec<base::message_proto::WindowsSession>,
     ) {
     }
 
     async fn handle_hash(
         &self,
         password: &str,
-        hash: hbb_common::message_proto::Hash,
+        hash: base::message_proto::Hash,
+        trust: &mut crate::trusted_devices::client::Session,
         peer: &mut hbb_common::Stream,
-    ) {
-        crate::client::handle_hash(self.lch.clone(), password, hash, self, peer).await;
+    ) -> bool {
+        crate::client::handle_hash(self.lch.clone(), password, hash, self, trust, peer).await
     }
 
     async fn handle_login_from_ui(
@@ -142,6 +143,7 @@ impl crate::client::Interface for HeadlessPortForwardInterface {
         os_password: String,
         password: String,
         remember: bool,
+        trust: &mut crate::trusted_devices::client::Session,
         peer: &mut hbb_common::Stream,
     ) {
         crate::client::handle_login_from_ui(
@@ -150,14 +152,16 @@ impl crate::client::Interface for HeadlessPortForwardInterface {
             os_password,
             password,
             remember,
+            trust,
             peer,
         )
-        .await;
+        .await
+        .unwrap_or_else(|err| self.on_error(&err.to_string()));
     }
 
     async fn handle_test_delay(
         &self,
-        delay: hbb_common::message_proto::TestDelay,
+        delay: base::message_proto::TestDelay,
         peer: &mut hbb_common::Stream,
     ) {
         crate::client::handle_test_delay(delay, peer).await;
