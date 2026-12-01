@@ -28,7 +28,7 @@ use std::{
         atomic::{AtomicBool, AtomicU64, Ordering},
         Arc, Mutex,
     },
-    time::Duration,
+    time::{Duration, Instant},
 };
 use winapi::{
     shared::minwindef::{BOOL, FALSE, TRUE},
@@ -1188,6 +1188,7 @@ pub mod client {
     pub struct CapturerPortable {
         width: usize,
         height: usize,
+        last_frame: Instant,
     }
 
     impl CapturerPortable {
@@ -1221,7 +1222,11 @@ pub mod client {
                     height = display.height();
                 }
             }
-            CapturerPortable { width, height }
+            CapturerPortable {
+                width,
+                height,
+                last_frame: Instant::now(),
+            }
         }
     }
 
@@ -1277,6 +1282,7 @@ pub mod client {
                     }
                     let frame_ptr = base.add(ADDR_CAPTURE_FRAME);
                     let data = slice::from_raw_parts(frame_ptr, frame_len);
+                    self.last_frame = Instant::now();
                     Ok(Frame::PixelBuffer(PixelBuffer::with_BGRA(
                         data,
                         self.width,
@@ -1285,6 +1291,17 @@ pub mod client {
                 } else {
                     let ptr = base.add(ADDR_CAPTURE_WOULDBLOCK);
                     let wouldblock = utils::ptr_to_i32(ptr);
+                    if self.last_frame.elapsed() >= Duration::from_secs(5) {
+                        hbb_common::throttled_log!(
+                            Duration::from_secs(30),
+                            warn,
+                            "Portable capture has no frame: write_counter={}, read_counter={}, wouldblock={}, session={:?}",
+                            utils::ptr_to_i32(base.add(ADDR_CAPTURE_FRAME_COUNTER)),
+                            utils::ptr_to_i32(base.add(ADDR_CAPTURE_FRAME_COUNTER + size_of::<i32>())),
+                            wouldblock,
+                            crate::platform::windows::get_current_process_session_id(),
+                        );
+                    }
                     if wouldblock == TRUE {
                         Err(std::io::Error::new(
                             std::io::ErrorKind::WouldBlock,

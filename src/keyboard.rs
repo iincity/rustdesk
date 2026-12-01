@@ -36,6 +36,24 @@ const OS_LOWER_ANDROID: &str = "android";
 #[cfg(any(target_os = "windows", target_os = "macos", target_os = "linux"))]
 static KEYBOARD_HOOKED: AtomicBool = AtomicBool::new(false);
 
+#[cfg(target_os = "windows")]
+fn should_capture_keyboard(hooked: bool, foreground_pid: u32, current_pid: u32) -> bool {
+    hooked && foreground_pid != 0 && foreground_pid == current_pid
+}
+
+#[cfg(all(test, target_os = "windows"))]
+mod keyboard_focus_tests {
+    use super::should_capture_keyboard;
+
+    #[test]
+    fn another_process_keeps_its_keyboard_input() {
+        assert!(!should_capture_keyboard(true, 200, 100));
+        assert!(!should_capture_keyboard(true, 0, 100));
+        assert!(should_capture_keyboard(true, 100, 100));
+        assert!(!should_capture_keyboard(false, 100, 100));
+    }
+}
+
 // Track key down state for relative mouse mode exit shortcut.
 // macOS: Cmd+G (track G key)
 // Windows/Linux: Ctrl+Alt (track whichever modifier was pressed last)
@@ -688,7 +706,24 @@ fn start_grab_loop() {
                 return None;
             }
 
-            let res = if KEYBOARD_HOOKED.load(Ordering::SeqCst) {
+            #[cfg(target_os = "windows")]
+            let keyboard_hooked = {
+                let mut foreground_pid = 0;
+                unsafe {
+                    winapi::um::winuser::GetWindowThreadProcessId(
+                        winapi::um::winuser::GetForegroundWindow(),
+                        &mut foreground_pid,
+                    );
+                }
+                should_capture_keyboard(
+                    KEYBOARD_HOOKED.load(Ordering::SeqCst),
+                    foreground_pid,
+                    std::process::id(),
+                )
+            };
+            #[cfg(target_os = "macos")]
+            let keyboard_hooked = KEYBOARD_HOOKED.load(Ordering::SeqCst);
+            let res = if keyboard_hooked {
                 client::process_event(&get_keyboard_mode(), &event, None);
                 if is_press {
                     None

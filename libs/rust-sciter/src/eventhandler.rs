@@ -161,8 +161,10 @@ fn process_events(me: &mut dyn EventHandler, he: HELEMENT, evtg: UINT, params: L
 			let nm = unsafe { &*scnm };
 
 			use dom::event::EventReason;
-			let code: BEHAVIOR_EVENTS = unsafe { ::std::mem::transmute(nm.cmd & 0x0_0FFF) };
-			let phase: PHASE_MASK = unsafe { ::std::mem::transmute(nm.cmd & 0xFFFF_F000) };
+			let Some((code, phase)) = decode_behavior_event(nm.cmd) else {
+				eprintln!("[sciter] warning! unknown behavior event {:08X}", nm.cmd);
+				return false as BOOL;
+			};
 			let reason = match code {
 				BEHAVIOR_EVENTS::EDIT_VALUE_CHANGED | BEHAVIOR_EVENTS::EDIT_VALUE_CHANGING => EventReason::EditChanged(nm.reason as UINT),
 
@@ -212,7 +214,7 @@ fn process_events(me: &mut dyn EventHandler, he: HELEMENT, evtg: UINT, params: L
 			assert!(!params.is_null());
 			let scnm = params as *const METHOD_PARAMS;
 			let nm = unsafe { &*scnm };
-			let code: BEHAVIOR_METHOD_IDENTIFIERS = unsafe { ::std::mem::transmute((*nm).method) };
+			let method = nm.method;
 			use capi::scbehavior::BEHAVIOR_METHOD_IDENTIFIERS::*;
 
 			// output values
@@ -222,18 +224,18 @@ fn process_events(me: &mut dyn EventHandler, he: HELEMENT, evtg: UINT, params: L
 			let handled = {
 				// unpack method parameters
 				use dom::event::MethodParams;
-				let reason = match code {
-					DO_CLICK => MethodParams::Click,
-					IS_EMPTY => MethodParams::IsEmpty(&mut is_empty),
-					GET_VALUE => MethodParams::GetValue(&mut method_value),
-					SET_VALUE => {
+				let reason = match method {
+					id if id == DO_CLICK as UINT => MethodParams::Click,
+					id if id == IS_EMPTY as UINT => MethodParams::IsEmpty(&mut is_empty),
+					id if id == GET_VALUE as UINT => MethodParams::GetValue(&mut method_value),
+					id if id == SET_VALUE as UINT => {
 						// Value from Sciter.
 						let payload = params as *const VALUE_PARAMS;
 						let pm = unsafe { &*payload };
 						MethodParams::SetValue(Value::from(&pm.value))
 					}
 
-					_ => MethodParams::Custom((*nm).method, params),
+					_ => MethodParams::Custom(method, params),
 				};
 
 				// call event handler
@@ -243,14 +245,14 @@ fn process_events(me: &mut dyn EventHandler, he: HELEMENT, evtg: UINT, params: L
 
 			if handled {
 				// Pack values back to Sciter.
-				match code {
-					GET_VALUE => {
+				match method {
+					id if id == GET_VALUE as UINT => {
 						let payload = params as *mut VALUE_PARAMS;
 						let pm = unsafe { &mut *payload };
 						method_value.pack_to(&mut pm.value);
 					}
 
-					IS_EMPTY => {
+					id if id == IS_EMPTY as UINT => {
 						let payload = params as *mut IS_EMPTY_PARAMS;
 						let pm = unsafe { &mut *payload };
 						pm.is_empty = is_empty as UINT;
@@ -286,4 +288,131 @@ fn process_events(me: &mut dyn EventHandler, he: HELEMENT, evtg: UINT, params: L
 		}
 	};
 	return result as BOOL;
+}
+
+fn decode_behavior_event(cmd: UINT) -> Option<(BEHAVIOR_EVENTS, PHASE_MASK)> {
+	let event_code = cmd & 0x0_0FFF;
+	// Sciter can add event IDs; only values declared by this binding may become Rust enums.
+	if !matches!(
+		event_code,
+		0x000..=0x00B
+			| 0x010..=0x013
+			| 0x015..=0x01C
+			| 0x080
+			| 0x08E..=0x092
+			| 0x095..=0x09F
+			| 0x0A0
+			| 0x0C0..=0x0C4
+			| 0x0D1..=0x0D4
+			| 0x0E0..=0x0E2
+			| 0x0F0..=0x0F1
+			| 0x100
+	) {
+		return None;
+	}
+
+	let phase_code = cmd & 0xFFFF_F000;
+	if !matches!(phase_code, 0x0000 | 0x8000 | 0x1_0000 | 0x1_8000) {
+		return None;
+	}
+
+	// The preceding checks restrict both transmute inputs to declared ABI discriminants.
+	let code = unsafe { ::std::mem::transmute(event_code) };
+	let phase = unsafe { ::std::mem::transmute(phase_code) };
+	Some((code, phase))
+}
+
+#[cfg(test)]
+mod tests {
+	use super::*;
+
+	struct IgnoreEvents;
+
+	impl EventHandler for IgnoreEvents {
+		fn on_event(
+			&mut self,
+			_: HELEMENT,
+			_: HELEMENT,
+			_: HELEMENT,
+			_: BEHAVIOR_EVENTS,
+			_: PHASE_MASK,
+			_: crate::dom::event::EventReason,
+		) -> bool {
+			panic!("unknown native event must not reach the application handler");
+		}
+
+		fn on_method_call(&mut self, _: HELEMENT, params: crate::dom::event::MethodParams) -> bool {
+			matches!(params, crate::dom::event::MethodParams::Custom(0x101, _))
+		}
+	}
+
+	#[test]
+	fn ignores_unknown_behavior_event_codes() {
+		let mut handler = IgnoreEvents;
+		let mut params = BEHAVIOR_EVENT_PARAMS {
+			cmd: 0x1d,
+			heTarget: std::ptr::null_mut(),
+			he: std::ptr::null_mut(),
+			reason: 0,
+			data: Default::default(),
+			name: std::ptr::null(),
+		};
+
+		let handled = process_events(
+			&mut handler,
+			std::ptr::null_mut(),
+			EVENT_GROUPS::HANDLE_BEHAVIOR_EVENT.0,
+			&mut params as *mut _ as LPVOID,
+		);
+
+		assert_eq!(handled, false as BOOL);
+	}
+
+	#[test]
+	fn rejects_gaps_between_declared_behavior_events() {
+		assert!(decode_behavior_event(0x0c).is_none());
+		assert!(decode_behavior_event(0x14).is_none());
+	}
+
+	#[test]
+	fn custom_method_id_does_not_abort_event_dispatch() {
+		let mut handler = IgnoreEvents;
+		let mut params = METHOD_PARAMS { method: 0x101 };
+		let handled = process_events(
+			&mut handler,
+			std::ptr::null_mut(),
+			EVENT_GROUPS::HANDLE_METHOD_CALL.0,
+			&mut params as *mut _ as LPVOID,
+		);
+		assert_eq!(handled, true as BOOL);
+	}
+
+	#[test]
+	fn ignores_unknown_behavior_event_phases() {
+		let mut handler = IgnoreEvents;
+		let mut params = BEHAVIOR_EVENT_PARAMS {
+			cmd: BEHAVIOR_EVENTS::BUTTON_CLICK as UINT | 0x2_0000,
+			heTarget: std::ptr::null_mut(),
+			he: std::ptr::null_mut(),
+			reason: 0,
+			data: Default::default(),
+			name: std::ptr::null(),
+		};
+
+		let handled = process_events(
+			&mut handler,
+			std::ptr::null_mut(),
+			EVENT_GROUPS::HANDLE_BEHAVIOR_EVENT.0,
+			&mut params as *mut _ as LPVOID,
+		);
+
+		assert_eq!(handled, false as BOOL);
+	}
+
+	#[test]
+	fn decodes_known_behavior_events_and_phases() {
+		let decoded = decode_behavior_event(BEHAVIOR_EVENTS::BUTTON_CLICK as UINT | PHASE_MASK::SINKING as UINT);
+
+		assert_eq!(decoded, Some((BEHAVIOR_EVENTS::BUTTON_CLICK, PHASE_MASK::SINKING)));
+	}
 }

@@ -644,6 +644,10 @@ function handleAbError(err) {
 }
 
 function getAb() {
+    if (handler.get_local_option("nexus-client-auth") == "Y") {
+        resetAb();
+        return;
+    }
     abLoading = true;
     abError = "";
     app.update();
@@ -666,6 +670,7 @@ function getAb() {
 }
 
 function updateAb() {
+    if (handler.get_local_option("nexus-client-auth") == "Y") return;
     httpRequest(handler.get_api_server() + "/api/ab", #post, { data: JSON.stringify(ab) }, function(data) {
     }, function(err, status) {
     }, getHttpHeaders());

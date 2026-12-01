@@ -55,6 +55,7 @@ class UserModel {
     networkError.value = '';
     networkErrorFromServer.value = false;
     final token = bind.mainGetLocalOption(key: 'access_token');
+    final nexusAuth = bind.mainGetLocalOption(key: 'nexus-client-auth') == 'Y';
     if (token == '') {
       await updateOtherModels();
       return;
@@ -70,12 +71,14 @@ class UserModel {
       refreshingUser = true;
       final http.Response response;
       try {
-        response = await http.post(Uri.parse('$url/api/currentUser'),
-            headers: {
-              'Content-Type': 'application/json',
-              'Authorization': 'Bearer $token'
-            },
-            body: json.encode(body));
+        final headers = {
+          'Content-Type': 'application/json',
+          'Authorization': 'Bearer $token'
+        };
+        response = nexusAuth
+            ? await http.get(Uri.parse('$url/api/v1/client/auth/me'), headers: headers)
+            : await http.post(Uri.parse('$url/api/currentUser'),
+                headers: headers, body: json.encode(body));
       } catch (e) {
         networkError.value = e.toString();
         rethrow;
@@ -138,6 +141,7 @@ class UserModel {
   Future<void> reset({bool resetOther = false}) async {
     await bind.mainSetLocalOption(key: 'access_token', value: '');
     await bind.mainSetLocalOption(key: 'user_info', value: '');
+    await bind.mainSetLocalOption(key: 'nexus-client-auth', value: '');
     if (resetOther) {
       await gFFI.abModel.reset();
       await gFFI.groupModel.reset();
@@ -161,6 +165,7 @@ class UserModel {
 
   // update ab and group status
   static Future<void> updateOtherModels() async {
+    if (bind.mainGetLocalOption(key: 'nexus-client-auth') == 'Y') return;
     await Future.wait([
       gFFI.abModel.pullAb(force: ForcePullAb.listAndCurrent, quiet: false),
       gFFI.groupModel.pull()
@@ -171,14 +176,17 @@ class UserModel {
     final tag = gFFI.dialogManager.showLoading(translate('Waiting'));
     try {
       final url = apiServer ?? await bind.mainGetApiServer();
+      final nexusAuth = bind.mainGetLocalOption(key: 'nexus-client-auth') == 'Y';
       final authHeaders = getHttpHeaders();
       authHeaders['Content-Type'] = "application/json";
       await http
-          .post(Uri.parse('$url/api/logout'),
-              body: jsonEncode({
-                'id': await bind.mainGetMyId(),
-                'uuid': await bind.mainGetUuid(),
-              }),
+          .post(Uri.parse(nexusAuth
+              ? '$url/api/v1/client/auth/logout'
+              : '$url/api/logout'),
+              body: nexusAuth ? '{}' : jsonEncode({
+                    'id': await bind.mainGetMyId(),
+                    'uuid': await bind.mainGetUuid(),
+                  }),
               headers: authHeaders)
           .timeout(Duration(seconds: 2));
     } catch (e) {
@@ -192,8 +200,16 @@ class UserModel {
   /// throw [RequestException]
   Future<LoginResponse> login(LoginRequest loginRequest) async {
     final url = await bind.mainGetApiServer();
-    final resp = await http.post(Uri.parse('$url/api/login'),
-        body: jsonEncode(loginRequest.toJson()));
+    final native = await http.post(Uri.parse('$url/api/v1/client/auth/login'),
+        body: jsonEncode({
+          'email': loginRequest.username,
+          'password': loginRequest.password,
+        }));
+    final nexusAuth = native.statusCode != 404;
+    final resp = nexusAuth
+        ? native
+        : await http.post(Uri.parse('$url/api/login'),
+            body: jsonEncode(loginRequest.toJson()));
 
     final Map<String, dynamic> body;
     try {
@@ -213,7 +229,17 @@ class UserModel {
       throw RequestException(0, body['error']);
     }
 
-    return getLoginResponseFromAuthBody(body);
+    final result = getLoginResponseFromAuthBody(body);
+    if (result.type == HttpType.kAuthResTypeToken &&
+        result.access_token != null) {
+      await bind.mainSetLocalOption(
+          key: 'nexus-client-auth', value: nexusAuth ? 'Y' : '');
+      if (nexusAuth) {
+        await gFFI.abModel.reset();
+        await gFFI.groupModel.reset();
+      }
+    }
+    return result;
   }
 
   LoginResponse getLoginResponseFromAuthBody(Map<String, dynamic> body) {
@@ -240,6 +266,18 @@ class UserModel {
   static Future<List<dynamic>> queryOidcLoginOptions() async {
     final url = await bind.mainGetApiServer();
     if (url.trim().isEmpty) return [];
+    final probe = await http.post(Uri.parse('$url/api/v1/client/auth/probe'),
+        body: '{}');
+    if (probe.statusCode == 200) {
+      try {
+        final capability = jsonDecode(probe.body);
+        if (capability is Map && capability['nexus_client_auth'] == true) {
+          return [];
+        }
+      } on FormatException {
+        // Older API servers may answer an unknown route with non-JSON content.
+      }
+    }
     final resp = await http.get(Uri.parse('$url/api/login-options'));
     const successStatusCodeStart = 200;
     const successStatusCodeEnd = 300;

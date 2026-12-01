@@ -21,6 +21,14 @@ mod cm;
 pub mod inline;
 pub mod remote;
 
+#[cfg(all(test, feature = "inline"))]
+#[test]
+fn embedded_index_uses_nexus_client_login() {
+    let html = inline::get_index();
+    assert!(html.contains("/api/v1/client/auth/probe"));
+    assert!(html.contains("/api/v1/client/auth/login"));
+}
+
 #[allow(dead_code)]
 type Status = (i32, bool, i64, String);
 

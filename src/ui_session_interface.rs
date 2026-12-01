@@ -1970,6 +1970,29 @@ impl<T: InvokeUiSession> Session<T> {
     }
 }
 
+fn rendezvous_token(access_token: &str, nexus_client_auth: bool) -> &str {
+    if nexus_client_auth {
+        ""
+    } else {
+        access_token
+    }
+}
+
+#[cfg(test)]
+mod rendezvous_token_tests {
+    use super::rendezvous_token;
+
+    #[test]
+    fn nexus_login_token_is_not_sent_to_rendezvous() {
+        assert_eq!(rendezvous_token("nexus-api-token", true), "");
+    }
+
+    #[test]
+    fn legacy_rustdesk_login_token_still_reaches_rendezvous() {
+        assert_eq!(rendezvous_token("legacy-token", false), "legacy-token");
+    }
+}
+
 #[tokio::main(flavor = "current_thread")]
 pub async fn io_loop<T: InvokeUiSession>(handler: Session<T>, round: u32) {
     #[cfg(any(target_os = "android", target_os = "ios"))]
@@ -1977,7 +2000,11 @@ pub async fn io_loop<T: InvokeUiSession>(handler: Session<T>, round: u32) {
     #[cfg(not(any(target_os = "android", target_os = "ios")))]
     let (sender, mut receiver) = mpsc::unbounded_channel::<Data>();
     *handler.sender.write().unwrap() = Some(sender.clone());
-    let token = LocalConfig::get_option("access_token");
+    let token = rendezvous_token(
+        &LocalConfig::get_option("access_token"),
+        LocalConfig::get_option("nexus-client-auth") == "Y",
+    )
+    .to_owned();
     let key = crate::get_key(false).await;
     #[cfg(not(any(target_os = "android", target_os = "ios")))]
     if handler.is_port_forward() {

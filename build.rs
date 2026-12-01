@@ -91,6 +91,18 @@ fn install_android_deps() {
 }
 
 fn main() {
+    if std::env::var_os("CARGO_FEATURE_INLINE").is_some() {
+        println!("cargo:rerun-if-changed=src/ui");
+        let python = if cfg!(windows) { "python" } else { "python3" };
+        let status = std::process::Command::new(python)
+            .arg("res/inline-sciter.py")
+            .status()
+            .expect("Python is required to embed the Sciter UI");
+        assert!(
+            status.success(),
+            "failed to regenerate the embedded Sciter UI"
+        );
+    }
     hbb_common::gen_version();
     install_android_deps();
     #[cfg(all(windows, feature = "inline"))]

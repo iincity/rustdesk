@@ -1,6 +1,8 @@
 #!/usr/bin/env python3
 
+import io
 import re
+from pathlib import Path
 
 
 def strip(s): return re.sub(r'\s+\n', '\n', re.sub(r'\n\s+', '\n', s))
@@ -41,7 +43,7 @@ def compress(s):
                                                                                   r'\"') + '"'
 
 
-with open('src/ui/inline.rs', 'wt') as fh:
+with io.StringIO() as fh:
     fh.write('const _COMMON_CSS: ' + compress(strip(common_css)) + ';\n')
     fh.write('const _COMMON_TIS: ' + compress(strip(common_tis)) + ';\n')
     fh.write('const _INDEX: ' + compress(strip(index)) + ';\n')
@@ -80,3 +82,8 @@ pub fn get_cm() -> String {
     replace(&_CONNECTION_MANAGER[..])
 }
 ''')
+    content = fh.getvalue()
+
+output = Path('src/ui/inline.rs')
+if not output.exists() or output.read_text(encoding='utf-8') != content:
+    output.write_text(content, encoding='utf-8')
